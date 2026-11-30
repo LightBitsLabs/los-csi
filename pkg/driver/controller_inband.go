@@ -10,10 +10,16 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	storagelisters "k8s.io/client-go/listers/storage/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/lightbitslabs/los-csi/pkg/lb"
 )
@@ -22,16 +28,33 @@ import (
 // calls ControllerPublishVolume, and keeps it after the Node object is gone.
 const vaNodeIDAnnotation = "csi.alpha.kubernetes.io/node-id"
 
-// nodeAttachments lists the CSI volume IDs the CO still holds attached to a
-// node through this driver, excluding attachments already being detached:
-// the CO marks one for deletion only once the node stopped using the volume,
-// or once it gave up on the node.
-type nodeAttachments interface {
-	AttachedVolumeIDs(ctx context.Context, nodeID string) ([]string, error)
+// nodeAttachment is an attachment of a volume to a node through this driver.
+type nodeAttachment struct {
+	name     string // VolumeAttachment name.
+	volumeID string // CSI volume ID.
 }
 
+// nodeAttachments lists the attachments the CO still holds to a node through
+// this driver, excluding attachments already being detached: the CO marks one
+// for deletion only once the node stopped using the volume, or once it gave
+// up on the node.
+type nodeAttachments interface {
+	// Attachments lists the attachments of `nodeID`. unless `fresh` is set,
+	// the list may lag the API server.
+	Attachments(ctx context.Context, nodeID string, fresh bool) ([]nodeAttachment, error)
+	// StillAttached reports whether the API server still holds attachment
+	// `name`.
+	StillAttached(ctx context.Context, name string) (bool, error)
+}
+
+// k8sNodeAttachments serves cached lists from informers once they synced,
+// and fresh lists, and cached ones before the sync, from the API server.
 type k8sNodeAttachments struct {
-	cs kubernetes.Interface
+	cs     kubernetes.Interface
+	vas    storagelisters.VolumeAttachmentLister
+	live   vaResolver
+	cached vaResolver
+	synced []cache.InformerSynced
 }
 
 func newK8sNodeAttachments() (nodeAttachments, error) {
@@ -43,61 +66,159 @@ func newK8sNodeAttachments() (nodeAttachments, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &k8sNodeAttachments{cs: cs}, nil
+	// the informers run for the life of the process.
+	return startK8sNodeAttachments(cs, make(chan struct{}))
 }
 
-func (a *k8sNodeAttachments) AttachedVolumeIDs(
-	ctx context.Context, nodeID string,
-) ([]string, error) {
-	vas, err := a.cs.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+func startK8sNodeAttachments(
+	cs kubernetes.Interface, stop <-chan struct{},
+) (*k8sNodeAttachments, error) {
+	f := informers.NewSharedInformerFactory(cs, 0)
+	vas := f.Storage().V1().VolumeAttachments()
+	pvs := f.Core().V1().PersistentVolumes()
+	csiNodes := f.Storage().V1().CSINodes()
+	if err := vas.Informer().SetTransform(stripManagedFields); err != nil {
+		return nil, err
+	}
+	if err := pvs.Informer().SetTransform(trimPV); err != nil {
+		return nil, err
+	}
+	a := &k8sNodeAttachments{
+		cs:   cs,
+		vas:  vas.Lister(),
+		live: liveVAResolver(cs),
+		cached: vaResolver{
+			pv: func(_ context.Context, name string) (*corev1.PersistentVolume, error) {
+				return pvs.Lister().Get(name)
+			},
+			csiNode: func(_ context.Context, name string) (*storagev1.CSINode, error) {
+				return csiNodes.Lister().Get(name)
+			},
+		},
+		synced: []cache.InformerSynced{
+			vas.Informer().HasSynced, pvs.Informer().HasSynced, csiNodes.Informer().HasSynced,
+		},
+	}
+	f.Start(stop)
+	return a, nil
+}
+
+func (a *k8sNodeAttachments) Attachments(
+	ctx context.Context, nodeID string, fresh bool,
+) ([]nodeAttachment, error) {
+	if !fresh && a.hasSynced() {
+		vas, err := a.vas.List(labels.Everything())
+		if err != nil {
+			return nil, fmt.Errorf("failed to list cached VolumeAttachments: %w", err)
+		}
+		return a.cached.attachments(ctx, vas, nodeID)
+	}
+	// an unset ResourceVersion makes this a consistent read:
+	// https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-get-and-list
+	list, err := a.cs.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list VolumeAttachments: %w", err)
 	}
-	var ids []string
-	for i := range vas.Items {
-		va := &vas.Items[i]
+	vas := make([]*storagev1.VolumeAttachment, len(list.Items))
+	for i := range list.Items {
+		vas[i] = &list.Items[i]
+	}
+	return a.live.attachments(ctx, vas, nodeID)
+}
+
+// StillAttached needs no node check: K8s derives a VolumeAttachment name from
+// its volume, attacher and node.
+func (a *k8sNodeAttachments) StillAttached(ctx context.Context, name string) (bool, error) {
+	va, err := a.cs.StorageV1().VolumeAttachments().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to get VolumeAttachment %s: %w", name, err)
+	}
+	return va.DeletionTimestamp == nil, nil
+}
+
+func (a *k8sNodeAttachments) hasSynced() bool {
+	for _, synced := range a.synced {
+		if !synced() {
+			return false
+		}
+	}
+	return true
+}
+
+// vaResolver places VolumeAttachments on nodes and volumes, reading PVs and
+// CSINodes from either the API server or the informer cache.
+type vaResolver struct {
+	pv      func(ctx context.Context, name string) (*corev1.PersistentVolume, error)
+	csiNode func(ctx context.Context, name string) (*storagev1.CSINode, error)
+}
+
+func liveVAResolver(cs kubernetes.Interface) vaResolver {
+	return vaResolver{
+		pv: func(ctx context.Context, name string) (*corev1.PersistentVolume, error) {
+			return cs.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
+		},
+		csiNode: func(ctx context.Context, name string) (*storagev1.CSINode, error) {
+			return cs.StorageV1().CSINodes().Get(ctx, name, metav1.GetOptions{})
+		},
+	}
+}
+
+func (r vaResolver) attachments(
+	ctx context.Context, vas []*storagev1.VolumeAttachment, nodeID string,
+) ([]nodeAttachment, error) {
+	var atts []nodeAttachment
+	for _, va := range vas {
 		if va.Spec.Attacher != driverName || va.DeletionTimestamp != nil {
 			continue
 		}
-		vaNodeID, err := a.vaNodeID(ctx, va.Name, va.Annotations, va.Spec.NodeName)
+		vaNodeID, err := r.vaNodeID(ctx, va.Name, va.Annotations, va.Spec.NodeName)
 		if err != nil {
 			return nil, err
 		}
 		if vaNodeID != nodeID {
 			continue
 		}
-		src := va.Spec.Source
-		if src.InlineVolumeSpec != nil && src.InlineVolumeSpec.CSI != nil {
-			ids = append(ids, src.InlineVolumeSpec.CSI.VolumeHandle)
-			continue
-		}
-		if src.PersistentVolumeName == nil {
-			return nil, fmt.Errorf("VolumeAttachment %s has no volume source", va.Name)
-		}
-		pv, err := a.cs.CoreV1().PersistentVolumes().Get(
-			ctx, *src.PersistentVolumeName, metav1.GetOptions{})
+		id, err := r.volumeID(ctx, va)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get PV %s: %w", *src.PersistentVolumeName, err)
+			return nil, err
 		}
-		if pv.Spec.CSI == nil {
-			return nil, fmt.Errorf("PV %s is not a CSI volume", pv.Name)
-		}
-		ids = append(ids, pv.Spec.CSI.VolumeHandle)
+		atts = append(atts, nodeAttachment{name: va.Name, volumeID: id})
 	}
-	return ids, nil
+	return atts, nil
+}
+
+func (r vaResolver) volumeID(ctx context.Context, va *storagev1.VolumeAttachment) (string, error) {
+	src := va.Spec.Source
+	if src.InlineVolumeSpec != nil && src.InlineVolumeSpec.CSI != nil {
+		return src.InlineVolumeSpec.CSI.VolumeHandle, nil
+	}
+	if src.PersistentVolumeName == nil {
+		return "", fmt.Errorf("VolumeAttachment %s has no volume source", va.Name)
+	}
+	pv, err := r.pv(ctx, *src.PersistentVolumeName)
+	if err != nil {
+		return "", fmt.Errorf("failed to get PV %s: %w", *src.PersistentVolumeName, err)
+	}
+	if pv.Spec.CSI == nil {
+		return "", fmt.Errorf("PV %s is not a CSI volume", pv.Name)
+	}
+	return pv.Spec.CSI.VolumeHandle, nil
 }
 
 // vaNodeID resolves the CSI node ID of an attachment the way external-attacher
 // does: its annotation, else the node's CSINode. an attachment it cannot place
 // is an error, so the caller keeps the trusted host instead of taking the
 // node for idle.
-func (a *k8sNodeAttachments) vaNodeID(
+func (r vaResolver) vaNodeID(
 	ctx context.Context, vaName string, annotations map[string]string, nodeName string,
 ) (string, error) {
 	if id, ok := annotations[vaNodeIDAnnotation]; ok {
 		return id, nil
 	}
-	csiNode, err := a.cs.StorageV1().CSINodes().Get(ctx, nodeName, metav1.GetOptions{})
+	csiNode, err := r.csiNode(ctx, nodeName)
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve node of VolumeAttachment %s: %w", vaName, err)
 	}
@@ -108,6 +229,31 @@ func (a *k8sNodeAttachments) vaNodeID(
 	}
 	return "", fmt.Errorf("failed to resolve node of VolumeAttachment %s: "+
 		"CSINode %s has no %s entry", vaName, nodeName, driverName)
+}
+
+func stripManagedFields(obj interface{}) (interface{}, error) {
+	if m, ok := obj.(metav1.Object); ok {
+		m.SetManagedFields(nil)
+	}
+	return obj, nil
+}
+
+// trimPV keeps only the fields vaResolver reads, as the cache holds every PV
+// of the K8s cluster.
+func trimPV(obj interface{}) (interface{}, error) {
+	pv, ok := obj.(*corev1.PersistentVolume)
+	if !ok {
+		return obj, nil
+	}
+	out := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: pv.Name, ResourceVersion: pv.ResourceVersion},
+	}
+	if csi := pv.Spec.CSI; csi != nil {
+		out.Spec.CSI = &corev1.CSIPersistentVolumeSource{
+			Driver: csi.Driver, VolumeHandle: csi.VolumeHandle,
+		}
+	}
+	return out, nil
 }
 
 // nodeLocks hands out one lock per node ID. entries are never freed: there
@@ -158,8 +304,8 @@ func (d *Driver) nodeAttachments() nodeAttachments {
 // it holds the node lock for writing from the attachment list to the delete.
 // ControllerPublishVolume holds it for reading, and the attacher annotates
 // its VolumeAttachment before it publishes, so a concurrent attach is either
-// listed here or finds the trusted host gone and NodeStageVolume re-creates
-// it.
+// in the fresh list or finds the trusted host gone and NodeStageVolume
+// re-creates it.
 //
 // a transient error is returned, so the CO retries the detach and with it the
 // cleanup. any other failure keeps the trusted host and is only logged, so a
@@ -187,35 +333,13 @@ func (d *Driver) reapTrustedHost(
 	lock.Lock()
 	defer lock.Unlock()
 
-	ids, err := att.AttachedVolumeIDs(ctx, nodeID)
+	held, err := trustedHostHeld(ctx, clnt, log, att, vid, nodeID)
 	if err != nil {
-		if isTransientK8sErr(err) {
-			log.WithError(err).Warn("trusted host cleanup deferred: failed to list node attachments")
-			return mkEagain("temporarily failed to list the attachments of node '%s'", nodeID)
-		}
-		log.WithError(err).Warn("trusted host cleanup skipped: failed to list node attachments")
-		return nil
+		return reapFailed(log, err, "failed to find the volumes attached to the node")
 	}
-	for _, id := range ids {
-		vlog := log.WithField("attached-vol", id)
-		other, err := parseCSIResourceID(id)
-		if err != nil {
-			vlog.WithError(err).Warn("trusted host cleanup skipped: unparsable volume ID")
-			return nil
-		}
-		if other.projName != vid.projName || other.uuid == vid.uuid {
-			continue
-		}
-		// volume UUIDs are unique, so finding the volume on this cluster is
-		// what places it here, whatever mgmt endpoints its StorageClass lists.
-		_, err = clnt.GetVolume(ctx, other.uuid, other.projName)
-		if err == nil {
-			vlog.Debug("trusted host still in use")
-			return nil
-		}
-		if !isStatusNotFound(err) {
-			return reapFailed(vlog, err, "failed to look up attached volume")
-		}
+	if held {
+		log.Debug("trusted host still in use")
+		return nil
 	}
 
 	err = clnt.DeleteTrustedHost(ctx, nodeID, vid.projName)
@@ -226,7 +350,74 @@ func (d *Driver) reapTrustedHost(
 	return nil
 }
 
+// trustedHostHeld reports whether a volume other than `vid`, of the same LB
+// cluster and project, is attached to `nodeID`. a holder found in the cache
+// counts once the API server confirms its attachment. the node is taken for
+// idle only on a fresh list, so an attachment the cache has not seen yet
+// keeps the trusted host.
+func trustedHostHeld(
+	ctx context.Context, clnt lb.Client, log *logrus.Entry,
+	att nodeAttachments, vid lbResourceID, nodeID string,
+) (bool, error) {
+	var holder string
+	atts, err := att.Attachments(ctx, nodeID, false)
+	if err == nil {
+		holder, err = trustedHostHolder(ctx, clnt, vid, atts)
+	}
+	if err != nil {
+		log.WithError(err).Debug("cached node attachments unusable")
+	}
+	if holder != "" {
+		live, err := att.StillAttached(ctx, holder)
+		if err != nil {
+			return false, err
+		}
+		if live {
+			return true, nil
+		}
+	}
+
+	atts, err = att.Attachments(ctx, nodeID, true)
+	if err != nil {
+		return false, err
+	}
+	holder, err = trustedHostHolder(ctx, clnt, vid, atts)
+	return holder != "", err
+}
+
+// trustedHostHolder returns the attachment in `atts` of a volume other than
+// `vid` on the same LB cluster and project, or "" if there is none. a node's
+// trusted host serves a single project, so volumes of other projects never
+// hold it.
+func trustedHostHolder(
+	ctx context.Context, clnt lb.Client, vid lbResourceID, atts []nodeAttachment,
+) (string, error) {
+	for _, a := range atts {
+		other, err := parseCSIResourceID(a.volumeID)
+		if err != nil {
+			return "", fmt.Errorf("unparsable volume ID on VolumeAttachment %s: %w", a.name, err)
+		}
+		if other.projName != vid.projName || other.uuid == vid.uuid {
+			continue
+		}
+		// volume UUIDs are unique, so finding the volume on this cluster is
+		// what places it here, whatever mgmt endpoints its StorageClass lists.
+		_, err = clnt.GetVolume(ctx, other.uuid, other.projName)
+		if err == nil {
+			return a.name, nil
+		}
+		if !isStatusNotFound(err) {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
 func reapFailed(log *logrus.Entry, err error, what string) error {
+	if isTransientK8sErr(err) {
+		log.WithError(err).Warnf("trusted host cleanup deferred: %s", what)
+		return mkEagain("temporarily trusted host cleanup: %s", what)
+	}
 	if shouldRetryOn(err) {
 		return mungeLBErr(log, err, "trusted host cleanup: %s", what)
 	}
