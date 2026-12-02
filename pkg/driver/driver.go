@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/fsnotify/fsnotify"
@@ -166,8 +167,9 @@ type Driver struct {
 	// rotation using both the traditional FS files (where a JWT might be
 	// exposed to the LB CSI plugin from the host FS) and using special CO
 	// mechanisms (e.g. K8s Secrets that can be exposed to the LB CSI plugin
-	// as files through the pod volumes mechanism).
-	jwt string
+	// as files through the pod volumes mechanism). it holds a string, see
+	// globalJWT().
+	jwt atomic.Value
 
 	// rwx states that the plugin will expose AccessMode_MULTI_NODE_MULTI_WRITER
 	// capability for all volumes.
@@ -425,12 +427,12 @@ func (d *Driver) setJWT(jwtPath string) {
 	b, err := os.ReadFile(jwtPath)
 	if err != nil {
 		log.WithError(err).Warn("failed to load global JWT, clearing it")
-		d.jwt = ""
+		d.jwt.Store("")
 		return
 	}
 
 	jwt := strings.TrimSpace(string(b))
-	d.jwt = jwt
+	d.jwt.Store(jwt)
 	log.Infof("loaded global JWT, size: %d bytes", len(jwt))
 }
 
@@ -520,12 +522,17 @@ func (d *Driver) PutLBClient(clnt lb.Client) {
 	d.lbclients.PutClient(clnt)
 }
 
+func (d *Driver) globalJWT() string {
+	jwt, _ := d.jwt.Load().(string)
+	return jwt
+}
+
 func (d *Driver) cloneCtxWithCreds(ctx context.Context, secrets map[string]string) context.Context {
 	jwt := ""
 	if jwtVal, ok := secrets[jwtSecretKey]; ok {
 		jwt = jwtVal
-	} else if d.jwt != "" {
-		jwt = d.jwt
+	} else {
+		jwt = d.globalJWT()
 	}
 	if jwt != "" {
 		// many times we see a user passing a jwt with `\n` at the end.
