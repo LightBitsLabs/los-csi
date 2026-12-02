@@ -37,9 +37,35 @@ type ipACLVol struct {
 
 // ipACLVolList holds the IP-ACL volumes staged on this node.
 type ipACLVolList struct {
-	mtx  sync.Mutex
-	vols map[guuid.UUID]*ipACLVol
-	dir  string // saves each volume here; empty: saves nothing.
+	mtx   sync.Mutex
+	vols  map[guuid.UUID]*ipACLVol
+	locks map[guuid.UUID]*sync.Mutex // see lockVol().
+	dir   string                     // saves each volume here; empty: saves nothing.
+}
+
+// lockVol holds a volume during its re-check update or its untrack, so an
+// update that started before an unstage can not enroll the node again after
+// it. the update can take up to ipACLRecheckTimeout, so it does not hold
+// the list.
+func (l *ipACLVolList) lockVol(uuid guuid.UUID) (unlock func()) {
+	l.mtx.Lock()
+	if l.locks == nil {
+		l.locks = map[guuid.UUID]*sync.Mutex{}
+	}
+	m, ok := l.locks[uuid]
+	if !ok {
+		m = &sync.Mutex{}
+		l.locks[uuid] = m
+	}
+	l.mtx.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+func (l *ipACLVolList) tracked(v *ipACLVol) bool {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	return l.vols[v.vid.uuid] == v
 }
 
 // track adds or refreshes a volume. nil `addrs` keeps the addresses already
@@ -59,9 +85,11 @@ func (l *ipACLVolList) track(vid lbResourceID, jwt string, addrs []string) error
 }
 
 func (l *ipACLVolList) untrack(uuid guuid.UUID) error {
+	defer l.lockVol(uuid)()
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 	delete(l.vols, uuid)
+	delete(l.locks, uuid)
 	return l.remove(uuid)
 }
 
@@ -92,6 +120,7 @@ func (l *ipACLVolList) drop(v *ipACLVol) error {
 		return nil
 	}
 	delete(l.vols, v.vid.uuid)
+	delete(l.locks, v.vid.uuid)
 	return l.remove(v.vid.uuid)
 }
 
@@ -204,6 +233,10 @@ func (d *Driver) recheckVolIPAcl(
 	ctx context.Context, log *logrus.Entry, clnt lb.Client, v *ipACLVol, addrs []string,
 ) {
 	log = log.WithFields(logrus.Fields{"vol-uuid": v.vid.uuid, "project": v.vid.projName})
+	defer d.ipACLVols.lockVol(v.vid.uuid)()
+	if !d.ipACLVols.tracked(v) {
+		return
+	}
 	vctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(v.jwt)), ipACLRecheckTimeout)
 	defer cancel()
 
