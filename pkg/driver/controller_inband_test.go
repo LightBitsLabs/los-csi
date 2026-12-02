@@ -22,6 +22,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	storagelisters "k8s.io/client-go/listers/storage/v1"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/lightbitslabs/los-csi/pkg/lb"
 	"github.com/lightbitslabs/los-csi/pkg/util/endpoint"
@@ -29,13 +31,35 @@ import (
 
 const reapNode = "worker-3.node"
 
+// fakeAttachments serves `cached` and `fresh` lists. attachments in `gone`
+// are no longer held by the API server.
 type fakeAttachments struct {
-	ids []string
-	err error
+	cached, fresh       []nodeAttachment
+	cachedErr, freshErr error
+	gone                map[string]bool
+	stillErr            error
+	freshLists          int
 }
 
-func (f *fakeAttachments) AttachedVolumeIDs(context.Context, string) ([]string, error) {
-	return f.ids, f.err
+func (f *fakeAttachments) Attachments(_ context.Context, _ string, fresh bool) ([]nodeAttachment, error) {
+	if fresh {
+		f.freshLists++
+		return f.fresh, f.freshErr
+	}
+	return f.cached, f.cachedErr
+}
+
+func (f *fakeAttachments) StillAttached(_ context.Context, name string) (bool, error) {
+	return !f.gone[name], f.stillErr
+}
+
+// synced serves the same attachments from the cache and the API server.
+func synced(atts ...nodeAttachment) *fakeAttachments {
+	return &fakeAttachments{cached: atts, fresh: atts}
+}
+
+func failing(err error) *fakeAttachments {
+	return &fakeAttachments{cachedErr: err, freshErr: err}
 }
 
 func reapVolID(eps, proj string) string {
@@ -55,12 +79,12 @@ func mkReapVid(t *testing.T, eps, proj string) lbResourceID {
 	return vid
 }
 
-func volIDs(vids ...lbResourceID) []string {
-	ids := make([]string, len(vids))
+func atts(vids ...lbResourceID) []nodeAttachment {
+	out := make([]nodeAttachment, len(vids))
 	for i, vid := range vids {
-		ids[i] = vid.String()
+		out[i] = nodeAttachment{name: fmt.Sprintf("va-%d", i), volumeID: vid.String()}
 	}
-	return ids
+	return out
 }
 
 func TestReapTrustedHost(t *testing.T) {
@@ -86,82 +110,110 @@ func TestReapTrustedHost(t *testing.T) {
 		expErr    bool
 	}{{
 		name:      "last volume of the cluster detached",
-		att:       &fakeAttachments{},
+		att:       synced(),
 		ci:        authCluster,
 		expDelete: true,
 	}, {
 		name:      "trusted host already gone",
-		att:       &fakeAttachments{},
+		att:       synced(),
 		ci:        authCluster,
 		deleteErr: thNotFound,
 		expDelete: true,
 	}, {
 		name:      "delete fails transiently",
-		att:       &fakeAttachments{},
+		att:       synced(),
 		ci:        authCluster,
 		deleteErr: unavailable,
 		expDelete: true,
 		expErr:    true,
 	}, {
 		name:      "delete fails for good",
-		att:       &fakeAttachments{},
+		att:       synced(),
 		ci:        authCluster,
 		deleteErr: denied,
 		expDelete: true,
 	}, {
 		name:    "same cluster and project still attached through other endpoints",
-		att:     &fakeAttachments{ids: volIDs(sameCluster)},
+		att:     synced(atts(sameCluster)...),
 		ci:      authCluster,
 		lookups: map[guuid.UUID]error{sameCluster.uuid: nil},
 	}, {
 		name:      "same project only on another cluster",
-		att:       &fakeAttachments{ids: volIDs(otherCluster)},
+		att:       synced(atts(otherCluster)...),
 		ci:        authCluster,
 		lookups:   map[guuid.UUID]error{otherCluster.uuid: volNotFound},
 		expDelete: true,
 	}, {
 		name:      "only volumes of another project attached",
-		att:       &fakeAttachments{ids: volIDs(otherProject)},
+		att:       synced(atts(otherProject)...),
 		ci:        authCluster,
 		expDelete: true,
 	}, {
 		name:      "detaching volume listed itself",
-		att:       &fakeAttachments{ids: volIDs(self)},
+		att:       synced(atts(self)...),
 		ci:        authCluster,
 		expDelete: true,
 	}, {
 		name:    "attached volume lookup fails transiently",
-		att:     &fakeAttachments{ids: volIDs(sameCluster)},
+		att:     synced(atts(sameCluster)...),
 		ci:      authCluster,
 		lookups: map[guuid.UUID]error{sameCluster.uuid: unavailable},
 		expErr:  true,
 	}, {
 		name:    "attached volume lookup fails for good",
-		att:     &fakeAttachments{ids: volIDs(sameCluster)},
+		att:     synced(atts(sameCluster)...),
 		ci:      authCluster,
 		lookups: map[guuid.UUID]error{sameCluster.uuid: denied},
 	}, {
 		name: "unparsable attached volume handle",
-		att:  &fakeAttachments{ids: []string{"garbage"}},
+		att:  synced(nodeAttachment{name: "va-0", volumeID: "garbage"}),
 		ci:   authCluster,
 	}, {
 		name:   "attachments unknown for now",
-		att:    &fakeAttachments{err: apierrors.NewServiceUnavailable("apiserver down")},
+		att:    failing(apierrors.NewServiceUnavailable("apiserver down")),
 		ci:     authCluster,
 		expErr: true,
 	}, {
 		name: "attachments unknown for good",
-		att:  &fakeAttachments{err: errors.New("unresolvable attachment")},
+		att:  failing(errors.New("unresolvable attachment")),
 		ci:   authCluster,
 	}, {
 		name:   "cluster info fails transiently",
-		att:    &fakeAttachments{},
+		att:    synced(),
 		ciErr:  unavailable,
 		expErr: true,
 	}, {
 		name: "cluster without in-band auth",
-		att:  &fakeAttachments{},
+		att:  synced(),
 		ci:   &lb.ClusterInfo{UUID: guuid.New()},
+	}, {
+		name: "cached holder detached since",
+		att: &fakeAttachments{
+			cached: atts(sameCluster),
+			gone:   map[string]bool{"va-0": true},
+		},
+		ci:        authCluster,
+		lookups:   map[guuid.UUID]error{sameCluster.uuid: nil},
+		expDelete: true,
+	}, {
+		name:    "attachment not in the cache yet",
+		att:     &fakeAttachments{fresh: atts(sameCluster)},
+		ci:      authCluster,
+		lookups: map[guuid.UUID]error{sameCluster.uuid: nil},
+	}, {
+		name:      "cache unusable",
+		att:       &fakeAttachments{cachedErr: errors.New("PV not cached")},
+		ci:        authCluster,
+		expDelete: true,
+	}, {
+		name: "cached holder confirmation fails transiently",
+		att: &fakeAttachments{
+			cached:   atts(sameCluster),
+			stillErr: apierrors.NewServiceUnavailable("apiserver down"),
+		},
+		ci:      authCluster,
+		lookups: map[guuid.UUID]error{sameCluster.uuid: nil},
+		expErr:  true,
 	}}
 
 	for _, tc := range testCases {
@@ -174,7 +226,7 @@ func TestReapTrustedHost(t *testing.T) {
 				if err != nil {
 					vol = nil
 				}
-				clnt.On("GetVolume", mock.Anything, uuid, "proj").Return(vol, err).Once()
+				clnt.On("GetVolume", mock.Anything, uuid, "proj").Return(vol, err)
 			}
 			if tc.expDelete {
 				clnt.On("DeleteTrustedHost", mock.Anything, reapNode, "proj").
@@ -191,6 +243,19 @@ func TestReapTrustedHost(t *testing.T) {
 	}
 }
 
+func TestReapKeepsWithoutFreshList(t *testing.T) {
+	const ep = "10.0.0.1:443"
+	self, other := mkReapVid(t, ep, "proj"), mkReapVid(t, ep, "proj")
+	att := synced(atts(other)...)
+	d := mkReapDriver(att)
+	clnt := &ClientMock{}
+	clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil)
+	clnt.On("GetVolume", mock.Anything, other.uuid, "proj").Return(&lb.Volume{}, nil)
+	require.NoError(t, d.reapTrustedHost(context.Background(), clnt, d.log, self, reapNode))
+	require.Zero(t, att.freshLists, "a confirmed cached holder must spare the full list")
+	clnt.AssertNotCalled(t, "DeleteTrustedHost", mock.Anything, mock.Anything, mock.Anything)
+}
+
 // a pod with two volumes: the trusted host must stay while either volume is
 // attached, and must go once both detach, also when they detach together.
 func TestReapPodWithTwoVolumes(t *testing.T) {
@@ -202,7 +267,7 @@ func TestReapPodWithTwoVolumes(t *testing.T) {
 		for _, va := range vas {
 			objs = append(objs, va)
 		}
-		d := mkReapDriver(&k8sNodeAttachments{cs: fake.NewSimpleClientset(objs...)})
+		d := mkReapDriver(startSyncedAttachments(t, objs...))
 		clnt := &ClientMock{}
 		clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil)
 		clnt.On("GetVolume", mock.Anything, mock.Anything, "proj").Return(&lb.Volume{}, nil)
@@ -273,7 +338,7 @@ func TestControllerUnpublishVolumeReapsTrustedHost(t *testing.T) {
 			clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil).Once()
 			clnt.On("DeleteTrustedHost", mock.Anything, reapNode, vid.projName).Return(tc.deleteErr).Once()
 
-			d := mkReapDriver(&fakeAttachments{})
+			d := mkReapDriver(synced())
 			d.lbclients = lb.NewClientPoolWithOptions(
 				func(context.Context, endpoint.Slice, string) (lb.Client, error) {
 					return clnt, nil
@@ -341,6 +406,25 @@ func mkPV(name, handle string) *corev1.PersistentVolume {
 	}
 }
 
+func startSyncedAttachments(t *testing.T, objs ...runtime.Object) *k8sNodeAttachments {
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	a, err := startK8sNodeAttachments(fake.NewSimpleClientset(objs...), stop)
+	require.NoError(t, err)
+	require.True(t, cache.WaitForCacheSync(stop, a.synced...))
+	return a
+}
+
+func attIDs(t *testing.T, a nodeAttachments, fresh bool) []string {
+	got, err := a.Attachments(context.Background(), reapNode, fresh)
+	require.NoError(t, err)
+	ids := make([]string, len(got))
+	for i, att := range got {
+		ids[i] = att.volumeID
+	}
+	return ids
+}
+
 func TestK8sNodeAttachments(t *testing.T) {
 	inline := mkVA("va-inline", driverName, reapNode, "", false)
 	inline.Spec.Source = storagev1.VolumeAttachmentSource{
@@ -350,7 +434,7 @@ func TestK8sNodeAttachments(t *testing.T) {
 			},
 		},
 	}
-	cs := fake.NewSimpleClientset(
+	a := startSyncedAttachments(t,
 		mkVA("va-live", driverName, reapNode, "pv-live", false),
 		mkVA("va-detaching", driverName, reapNode, "pv-detaching", true),
 		mkVA("va-other-node", driverName, "worker-4.node", "pv-other-node", false),
@@ -367,11 +451,57 @@ func TestK8sNodeAttachments(t *testing.T) {
 		mkPV("pv-no-annotation", "h-no-annotation"),
 		mkPV("pv-no-annotation-other", "h-no-annotation-other"),
 	)
-	a := &k8sNodeAttachments{cs: cs}
+	for _, fresh := range []bool{false, true} {
+		require.ElementsMatch(t, []string{"h-live", "h-inline", "h-no-annotation"}, attIDs(t, a, fresh),
+			"fresh=%v", fresh)
+	}
+}
 
-	ids, err := a.AttachedVolumeIDs(context.Background(), reapNode)
+func TestK8sNodeAttachmentsCacheUse(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		mkVA("va-live", driverName, reapNode, "pv-live", false), mkPV("pv-live", "h-live"))
+	empty := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	isSynced := false
+	a := &k8sNodeAttachments{
+		cs:     cs,
+		vas:    storagelisters.NewVolumeAttachmentLister(empty),
+		live:   liveVAResolver(cs),
+		cached: liveVAResolver(cs),
+		synced: []cache.InformerSynced{func() bool { return isSynced }},
+	}
+	require.Equal(t, []string{"h-live"}, attIDs(t, a, false), "an unsynced cache must not be read")
+	isSynced = true
+	require.Empty(t, attIDs(t, a, false))
+	require.Equal(t, []string{"h-live"}, attIDs(t, a, true), "a fresh list must bypass the cache")
+}
+
+func TestK8sNodeAttachmentsStillAttached(t *testing.T) {
+	a := &k8sNodeAttachments{cs: fake.NewSimpleClientset(
+		mkVA("va-live", driverName, reapNode, "pv", false),
+		mkVA("va-detaching", driverName, reapNode, "pv", true),
+	)}
+	for name, exp := range map[string]bool{"va-live": true, "va-detaching": false, "va-gone": false} {
+		got, err := a.StillAttached(context.Background(), name)
+		require.NoError(t, err)
+		require.Equal(t, exp, got, name)
+	}
+}
+
+func TestTrimPV(t *testing.T) {
+	pv := mkPV("pv-1", "h-1")
+	pv.Spec.CSI.VolumeAttributes = map[string]string{"k": "v"}
+	pv.Spec.Capacity = corev1.ResourceList{}
+	pv.Annotations = map[string]string{"k": "v"}
+	got, err := trimPV(pv)
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"h-live", "h-inline", "h-no-annotation"}, ids)
+	require.Equal(t, &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-1"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: driverName, VolumeHandle: "h-1"},
+			},
+		},
+	}, got)
 }
 
 func TestK8sNodeAttachmentsUnresolvable(t *testing.T) {
@@ -392,9 +522,11 @@ func TestK8sNodeAttachmentsUnresolvable(t *testing.T) {
 		},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := &k8sNodeAttachments{cs: fake.NewSimpleClientset(tc.objs...)}
-			_, err := a.AttachedVolumeIDs(context.Background(), reapNode)
-			require.Error(t, err, "an unresolvable attachment must not read as detached")
+			a := startSyncedAttachments(t, tc.objs...)
+			for _, fresh := range []bool{false, true} {
+				_, err := a.Attachments(context.Background(), reapNode, fresh)
+				require.Error(t, err, "an unresolvable attachment must not read as detached, fresh=%v", fresh)
+			}
 		})
 	}
 }
