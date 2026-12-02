@@ -104,10 +104,17 @@ func TestRecheckIPAcl(t *testing.T) {
 			wantAddrs: []string{loopbackAddr},
 		},
 		{
-			name:      "new address is enrolled",
+			name:      "new address replaces the stale one",
 			enrolled:  []string{"10.0.0.9"},
 			cur:       []string{"10.0.0.9"},
-			wantACL:   []string{"10.0.0.9", loopbackAddr},
+			wantACL:   []string{loopbackAddr},
+			wantAddrs: []string{loopbackAddr},
+		},
+		{
+			name:      "addresses of other nodes stay",
+			enrolled:  []string{"10.0.0.9"},
+			cur:       []string{"10.0.0.8", "10.0.0.9"},
+			wantACL:   []string{"10.0.0.8", loopbackAddr},
 			wantAddrs: []string{loopbackAddr},
 		},
 		{
@@ -230,6 +237,32 @@ func TestRecheckIPAclGlobalJWTFallback(t *testing.T) {
 	}
 }
 
+func TestRecheckIPAclAfterRestartRemovesStaleAddress(t *testing.T) {
+	vid := mkRecheckVid(t, "127.0.0.1:443")
+	l := mkStoredVolList(t)
+	require.NoError(t, l.track(vid, "jwt", []string{"10.0.0.9"}))
+
+	clnt := mkRecheckClient("127.0.0.1:443")
+	var got *lb.VolumeUpdate
+	onUpdateVolume(clnt, vid, []string{"10.0.0.8", "10.0.0.9"}, nil, &got)
+	d := mkRecheckDriver(clnt)
+	d.ipACLVols.dir = l.dir
+	n, err := d.ipACLVols.load()
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+
+	d.recheckIPAcl(context.Background())
+
+	clnt.AssertExpectations(t)
+	require.NotNil(t, got)
+	require.Equal(t, []string{"10.0.0.8", loopbackAddr}, got.IPAcl)
+
+	restarted := &ipACLVolList{dir: l.dir}
+	_, err = restarted.load()
+	require.NoError(t, err)
+	require.Equal(t, []string{loopbackAddr}, restarted.list()[0].prev, "the new addresses must be saved")
+}
+
 func TestRecheckIPAclLoopStartsAtOnce(t *testing.T) {
 	vid := mkRecheckVid(t, "127.0.0.1:443")
 	clnt := mkRecheckClient("127.0.0.1:443")
@@ -267,8 +300,8 @@ func TestRecheckIPAclOneClusterInfoPerCluster(t *testing.T) {
 	d.recheckIPAcl(context.Background())
 
 	clnt.AssertExpectations(t)
-	require.Equal(t, []string{"10.0.0.9", loopbackAddr}, got1.IPAcl)
-	require.Equal(t, []string{"10.0.0.8", loopbackAddr}, got2.IPAcl)
+	require.Equal(t, []string{loopbackAddr}, got1.IPAcl)
+	require.Equal(t, []string{loopbackAddr}, got2.IPAcl)
 }
 
 func ctxHasJWT(jwt string) interface{} {

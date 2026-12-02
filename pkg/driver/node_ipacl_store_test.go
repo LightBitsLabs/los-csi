@@ -41,6 +41,7 @@ func TestIPAclVolListSurvivesRestart(t *testing.T) {
 	require.Equal(t, vid1.String(), got[vid1.uuid.String()].vid.String())
 	require.Equal(t, "jwt1", got[vid1.uuid.String()].jwt)
 	require.Nil(t, got[vid1.uuid.String()].addrs, "the first re-check must compare against the volume")
+	require.Equal(t, []string{"10.0.0.5"}, got[vid1.uuid.String()].prev)
 	require.Equal(t, vid2.String(), got[vid2.uuid.String()].vid.String())
 	require.Empty(t, got[vid2.uuid.String()].jwt)
 }
