@@ -413,7 +413,7 @@ func (d *Driver) Run() error {
 
 	n, err := d.ipACLVols.load()
 	if err != nil {
-		d.log.WithError(err).Warn("failed to load some saved IP-ACL re-check entries")
+		d.log.WithError(err).Warn("skipped saved IP-ACL re-check entries, their volumes are re-checked after their next stage")
 	}
 	d.log.WithField("volumes", n).Info("IP-ACL re-check list loaded")
 	go d.recheckIPAclLoop(ctx)

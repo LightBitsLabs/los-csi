@@ -75,14 +75,14 @@ func TestIPAclVolListLoad(t *testing.T) {
 	other := mkRecheckVid(t, "10.0.0.1:443")
 	noACL := other
 	noACL.ipACL = false
-	tmp := filepath.Join(l.dir, ".tmp-123")
-	for path, data := range map[string]string{
-		tmp:                                     `{"jwt":"x"}`,
-		filepath.Join(l.dir, "bad.json"):        `{`,
-		filepath.Join(l.dir, "unparsable.json"): `{"volumeHandle":"foo"}`,
-		l.statePath(other.uuid):                 `{"volumeHandle":"` + noACL.String() + `"}`,
+	bad := map[string]string{
+		filepath.Join(l.dir, ".tmp-123"):                  `{"jwt":"x"}`,
+		filepath.Join(l.dir, "bad.json"):                  `{`,
+		filepath.Join(l.dir, "unparsable.json"):           `{"volumeHandle":"foo"}`,
+		l.statePath(other.uuid):                           `{"volumeHandle":"` + noACL.String() + `"}`,
 		filepath.Join(l.dir, good.uuid.String()+"x.json"): `{"volumeHandle":"` + good.String() + `"}`,
-	} {
+	}
+	for path, data := range bad {
 		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
 	}
 
@@ -91,5 +91,11 @@ func TestIPAclVolListLoad(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 1, n, "a bad entry must not stop the others from loading")
 	require.Equal(t, good.uuid, restarted.list()[0].vid.uuid)
-	require.NoFileExists(t, tmp)
+	for path := range bad {
+		require.NoFileExists(t, path)
+	}
+
+	n, err = (&ipACLVolList{dir: l.dir}).load()
+	require.NoError(t, err, "a removed entry must not fail the next load")
+	require.Equal(t, 1, n)
 }

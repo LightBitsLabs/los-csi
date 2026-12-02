@@ -69,8 +69,9 @@ func (l *ipACLVolList) remove(uuid guuid.UUID) error {
 	return err
 }
 
-// load tracks the saved volumes, and returns how many it tracked. it skips
-// an unreadable entry and goes on with the others.
+// load tracks the saved volumes, and returns how many it tracked. it removes
+// an unreadable entry, which would fail every later load, and goes on with
+// the others.
 func (l *ipACLVolList) load() (int, error) {
 	if l.dir == "" {
 		return 0, nil
@@ -97,7 +98,7 @@ func (l *ipACLVolList) load() (int, error) {
 		}
 		vid, jwt, err := readIPAclVolState(path)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			errs = append(errs, fmt.Errorf("%s: %w", path, errors.Join(err, os.Remove(path))))
 			continue
 		}
 		l.vols[vid.uuid] = &ipACLVol{vid: vid, jwt: jwt}
