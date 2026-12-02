@@ -194,6 +194,42 @@ func TestRecheckIPAclUnstageWaitsForUpdate(t *testing.T) {
 	clnt.AssertExpectations(t)
 }
 
+func TestRecheckIPAclGlobalJWTFallback(t *testing.T) {
+	for _, global := range []string{"global", ""} {
+		t.Run("global JWT "+map[bool]string{true: "set", false: "not set"}[global != ""], func(t *testing.T) {
+			vid := mkRecheckVid(t, "127.0.0.1:443")
+			clnt := mkRecheckClient("127.0.0.1:443")
+			clnt.On("UpdateVolume", ctxHasJWT("stage"), vid.uuid, vid.projName, mock.Anything).
+				Return((*lb.Volume)(nil), status.Error(codes.PermissionDenied, "token revoked")).Once()
+			var got *lb.VolumeUpdate
+			if global != "" {
+				clnt.On("UpdateVolume", ctxHasJWT(global), vid.uuid, vid.projName, mock.Anything).
+					Run(func(args mock.Arguments) {
+						got, _ = args.Get(3).(lb.VolumeUpdateHook)(&lb.Volume{IPAcl: []string{"10.0.0.9"}})
+					}).
+					Return(&lb.Volume{}, nil).Once()
+			}
+			d := mkRecheckDriver(clnt)
+			d.jwt.Store(global)
+			require.NoError(t, d.ipACLVols.track(vid, "stage", []string{"10.0.0.9"}))
+
+			d.recheckIPAcl(context.Background())
+
+			clnt.AssertExpectations(t)
+			vols := d.ipACLVols.list()
+			require.Len(t, vols, 1, "a rejected JWT must not stop the re-check")
+			if global == "" {
+				require.Nil(t, got)
+				require.Equal(t, []string{"10.0.0.9"}, vols[0].addrs)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, []string{loopbackAddr}, vols[0].addrs)
+			require.Equal(t, "stage", vols[0].jwt, "the saved JWT stays for the next stage to replace")
+		})
+	}
+}
+
 func TestRecheckIPAclLoopStartsAtOnce(t *testing.T) {
 	vid := mkRecheckVid(t, "127.0.0.1:443")
 	clnt := mkRecheckClient("127.0.0.1:443")
@@ -243,19 +279,34 @@ func ctxHasJWT(jwt string) interface{} {
 }
 
 func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
+	rejected := status.Error(codes.Unauthenticated, "token expired")
 	testCases := []struct {
 		name      string
 		firstErr  error
+		secondErr error
+		global    string
 		wantFound bool
 	}{
 		{
 			name:      "rejected JWT falls back to the next volume's JWT",
-			firstErr:  status.Error(codes.Unauthenticated, "token expired"),
+			firstErr:  rejected,
 			wantFound: true,
 		},
 		{
 			name:     "unreachable cluster is not retried with other JWTs",
 			firstErr: status.Error(codes.Unavailable, "down"),
+		},
+		{
+			name:      "rejected volume JWTs fall back to the global JWT",
+			firstErr:  rejected,
+			secondErr: rejected,
+			global:    "global",
+			wantFound: true,
+		},
+		{
+			name:      "rejected volume JWTs and no global JWT",
+			firstErr:  rejected,
+			secondErr: rejected,
 		},
 	}
 	for _, tc := range testCases {
@@ -265,12 +316,19 @@ func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
 			clnt.On("Targets").Return("127.0.0.1:443").Maybe()
 			clnt.On("Close").Return().Maybe()
 			clnt.On("RemoteOk", mock.Anything).Return(nil).Maybe()
+			found := &lb.ClusterInfo{NvmeEndpoints: []string{loopbackAddr + ":4420"}}
 			clnt.On("GetClusterInfo", ctxHasJWT("first")).Return((*lb.ClusterInfo)(nil), tc.firstErr).Once()
-			if tc.wantFound {
-				clnt.On("GetClusterInfo", ctxHasJWT("second")).
-					Return(&lb.ClusterInfo{NvmeEndpoints: []string{loopbackAddr + ":4420"}}, nil).Once()
+			switch {
+			case tc.secondErr != nil:
+				clnt.On("GetClusterInfo", ctxHasJWT("second")).Return((*lb.ClusterInfo)(nil), tc.secondErr).Once()
+			case tc.wantFound:
+				clnt.On("GetClusterInfo", ctxHasJWT("second")).Return(found, nil).Once()
+			}
+			if tc.global != "" {
+				clnt.On("GetClusterInfo", ctxHasJWT(tc.global)).Return(found, nil).Once()
 			}
 			d := mkRecheckDriver(clnt)
+			d.jwt.Store(tc.global)
 			vols := []*ipACLVol{
 				{vid: mkRecheckVid(t, "127.0.0.1:443"), jwt: "first"},
 				{vid: mkRecheckVid(t, "127.0.0.1:443"), jwt: "first"},
@@ -281,7 +339,8 @@ func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
 
 			clnt.AssertExpectations(t)
 			if !tc.wantFound {
-				require.Equal(t, codes.Unavailable, status.Code(err))
+				require.Error(t, err)
+				require.Equal(t, status.Code(tc.firstErr) == codes.Unavailable, !jwtRejected(err))
 				return
 			}
 			require.NoError(t, err)

@@ -188,36 +188,51 @@ func (d *Driver) recheckClusterIPAcl(ctx context.Context, vols []*ipACLVol) {
 	}
 }
 
+func jwtRejected(err error) bool {
+	c := status.Code(err)
+	return c == codes.Unauthenticated || c == codes.PermissionDenied
+}
+
 // recheckClusterInfo gets the cluster info with the JWT of each volume in
-// turn, until one is accepted: the volumes of one cluster can belong to
-// different projects, and one JWT can expire before the others.
+// turn, and then with the global JWT, until one is accepted: the volumes of
+// one cluster can belong to different projects, and one JWT can expire
+// before the others.
 func (d *Driver) recheckClusterInfo(
 	ctx context.Context, vols []*ipACLVol,
 ) (lb.Client, *lb.ClusterInfo, error) {
+	jwts := make([]string, 0, len(vols)+1)
+	for _, v := range vols {
+		jwts = append(jwts, v.jwt)
+	}
+	if d.globalJWT() != "" {
+		jwts = append(jwts, "")
+	}
 	tried := map[string]bool{}
 	var err error
-	for _, v := range vols {
-		if tried[v.jwt] {
+	for _, jwt := range jwts {
+		if tried[jwt] {
 			continue
 		}
-		tried[v.jwt] = true
+		tried[jwt] = true
 		var clnt lb.Client
 		var ci *lb.ClusterInfo
-		clnt, ci, err = d.getClusterInfo(ctx, v)
+		clnt, ci, err = d.getClusterInfo(ctx, vols[0].vid, jwt)
 		if err == nil {
 			return clnt, ci, nil
 		}
-		if c := status.Code(err); c != codes.Unauthenticated && c != codes.PermissionDenied {
+		if !jwtRejected(err) {
 			return nil, nil, err
 		}
 	}
 	return nil, nil, err
 }
 
-func (d *Driver) getClusterInfo(ctx context.Context, v *ipACLVol) (lb.Client, *lb.ClusterInfo, error) {
-	cctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(v.jwt)), ipACLRecheckTimeout)
+func (d *Driver) getClusterInfo(
+	ctx context.Context, vid lbResourceID, jwt string,
+) (lb.Client, *lb.ClusterInfo, error) {
+	cctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(jwt)), ipACLRecheckTimeout)
 	defer cancel()
-	clnt, err := d.GetLBClient(cctx, v.vid.mgmtEPs, v.vid.scheme)
+	clnt, err := d.GetLBClient(cctx, vid.mgmtEPs, vid.scheme)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -237,10 +252,16 @@ func (d *Driver) recheckVolIPAcl(
 	if !d.ipACLVols.tracked(v) {
 		return
 	}
-	vctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(v.jwt)), ipACLRecheckTimeout)
-	defer cancel()
-
-	reset, err := updateNodeIPAcl(vctx, log, clnt, v.vid, addrs, true)
+	reset, err := d.recheckUpdate(ctx, log, clnt, v.vid, v.jwt, addrs)
+	if v.jwt != "" && jwtRejected(err) {
+		if d.globalJWT() == "" {
+			log.WithError(err).Error("node-stage JWT rejected and no global JWT set, " +
+				"volume IP-ACL not updated")
+			return
+		}
+		log.WithError(err).Error("node-stage JWT rejected, retrying with the global JWT")
+		reset, err = d.recheckUpdate(ctx, log, clnt, v.vid, "", addrs)
+	}
 	switch {
 	case status.Code(err) == codes.NotFound:
 		d.dropIPAclVol(log, v)
@@ -255,6 +276,16 @@ func (d *Driver) recheckVolIPAcl(
 		log.WithField("ip-acl-addrs", fmt.Sprintf("%#q", addrs)).
 			Info("node data-path addresses enrolled in volume IP-ACL")
 	}
+}
+
+// recheckUpdate updates the volume IP-ACL with `jwt`, or with the global JWT
+// if it is empty.
+func (d *Driver) recheckUpdate(
+	ctx context.Context, log *logrus.Entry, clnt lb.Client, vid lbResourceID, jwt string, addrs []string,
+) (reset bool, err error) {
+	vctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(jwt)), ipACLRecheckTimeout)
+	defer cancel()
+	return updateNodeIPAcl(vctx, log, clnt, vid, addrs, true)
 }
 
 func (d *Driver) dropIPAclVol(log *logrus.Entry, v *ipACLVol) {
