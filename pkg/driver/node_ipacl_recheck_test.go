@@ -158,6 +158,42 @@ func TestRecheckIPAcl(t *testing.T) {
 	}
 }
 
+func TestRecheckIPAclUnstageWaitsForUpdate(t *testing.T) {
+	vid := mkRecheckVid(t, "127.0.0.1:443")
+	clnt := mkRecheckClient("127.0.0.1:443")
+	inUpdate, release := make(chan struct{}), make(chan struct{})
+	clnt.On("UpdateVolume", mock.Anything, vid.uuid, vid.projName, mock.Anything).
+		Run(func(mock.Arguments) {
+			close(inUpdate)
+			<-release
+		}).
+		Return(&lb.Volume{}, nil).Once()
+	d := mkRecheckDriver(clnt)
+	require.NoError(t, d.ipACLVols.track(vid, "jwt", []string{"10.0.0.9"}))
+
+	rechecked := make(chan struct{})
+	go func() {
+		d.recheckIPAcl(context.Background())
+		close(rechecked)
+	}()
+	<-inUpdate
+	untracked := make(chan error)
+	go func() { untracked <- d.ipACLVols.untrack(vid.uuid) }()
+	select {
+	case <-untracked:
+		t.Fatal("untrack must wait for the update in progress")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-rechecked
+	require.NoError(t, <-untracked)
+	require.Empty(t, d.ipACLVols.list(), "the update must not track the volume again")
+
+	stale := &ipACLVol{vid: vid, jwt: "jwt", addrs: []string{"10.0.0.9"}}
+	d.recheckVolIPAcl(context.Background(), d.log, clnt, stale, []string{loopbackAddr})
+	clnt.AssertExpectations(t)
+}
+
 func TestRecheckIPAclLoopStartsAtOnce(t *testing.T) {
 	vid := mkRecheckVid(t, "127.0.0.1:443")
 	clnt := mkRecheckClient("127.0.0.1:443")
