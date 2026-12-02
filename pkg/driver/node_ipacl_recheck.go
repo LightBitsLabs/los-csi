@@ -102,15 +102,17 @@ func jwtCreds(jwt string) map[string]string {
 	return map[string]string{jwtSecretKey: jwt}
 }
 
+// recheckIPAclLoop re-checks at once and then every period: the addresses
+// can change while the plugin is down.
 func (d *Driver) recheckIPAclLoop(ctx context.Context) {
 	ticker := time.NewTicker(ipACLRecheckPeriod)
 	defer ticker.Stop()
 	for {
+		d.recheckIPAcl(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.recheckIPAcl(ctx)
 		}
 	}
 }

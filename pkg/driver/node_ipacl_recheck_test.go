@@ -6,6 +6,7 @@ package driver
 import (
 	"context"
 	"testing"
+	"time"
 
 	guuid "github.com/google/uuid"
 	"github.com/sirupsen/logrus"
@@ -155,6 +156,29 @@ func TestRecheckIPAcl(t *testing.T) {
 			require.Equal(t, tc.wantAddrs, vols[0].addrs)
 		})
 	}
+}
+
+func TestRecheckIPAclLoopStartsAtOnce(t *testing.T) {
+	vid := mkRecheckVid(t, "127.0.0.1:443")
+	clnt := mkRecheckClient("127.0.0.1:443")
+	var got *lb.VolumeUpdate
+	onUpdateVolume(clnt, vid, []string{"10.0.0.9"}, nil, &got)
+	d := mkRecheckDriver(clnt)
+	require.NoError(t, d.ipACLVols.track(vid, "jwt", []string{"10.0.0.9"}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		d.recheckIPAclLoop(ctx)
+		close(done)
+	}()
+	require.Eventually(t, func() bool {
+		vols := d.ipACLVols.list()
+		return len(vols) == 1 && strlist.AreEqual(vols[0].addrs, []string{loopbackAddr})
+	}, ipACLRecheckPeriod/3, 10*time.Millisecond, "the first re-check must not wait for the period")
+	cancel()
+	<-done
+	clnt.AssertExpectations(t)
 }
 
 func TestRecheckIPAclOneClusterInfoPerCluster(t *testing.T) {
