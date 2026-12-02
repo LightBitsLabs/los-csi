@@ -58,16 +58,23 @@ func nodeDataPathAddrs(ci *lb.ClusterInfo, vid lbResourceID) ([]string, error) {
 	return addrs, nil
 }
 
-// mergeNodeIPAcl returns the volume IP-ACL with `addrs` enrolled, or nil if
-// no update is needed. an ALLOW_ANY set externally is left untouched, an
-// ALLOW_NONE placeholder is displaced by the first real entry.
-func mergeNodeIPAcl(cur, addrs []string) ([]string, error) {
+// mergeNodeIPAcl returns the volume IP-ACL with `addrs` enrolled and the
+// node's `stale` addresses removed, or nil if no update is needed. an
+// ALLOW_ANY set externally is left untouched, an ALLOW_NONE placeholder is
+// displaced by the first real entry.
+func mergeNodeIPAcl(cur, addrs, stale []string) ([]string, error) {
 	if strlist.Contains(cur, lb.ACLAllowAny) {
 		return nil, nil
 	}
 	have := strlist.Remove(strlist.CopyUniqueSorted(cur), lb.ACLAllowNone)
-	ipACL := strlist.CopyUniqueSorted(append(have, addrs...))
-	if len(ipACL) == len(have) {
+	kept := make([]string, 0, len(have)+len(addrs))
+	for _, a := range have {
+		if !strlist.Contains(stale, a) {
+			kept = append(kept, a)
+		}
+	}
+	ipACL := strlist.CopyUniqueSorted(append(kept, addrs...))
+	if strlist.AreEqual(ipACL, have) {
 		return nil, nil
 	}
 	if len(ipACL) > maxIPAclEntries {
@@ -89,18 +96,20 @@ func (d *Driver) enrollNodeIPAcl(
 	if err != nil {
 		return nil, err
 	}
-	if _, err = updateNodeIPAcl(ctx, log, clnt, vid, addrs, false); err != nil {
+	if _, err = updateNodeIPAcl(ctx, log, clnt, vid, addrs, nil, false); err != nil {
 		return nil, err
 	}
 	return addrs, nil
 }
 
-// updateNodeIPAcl merges `addrs` into the volume IP-ACL. with
+// updateNodeIPAcl merges `addrs` into the volume IP-ACL and removes the
+// `stale` addresses the node enrolled before. a node that shares a source
+// address with another node, for example behind NAT, removes it for both. with
 // `keepAllowNone`, an IP-ACL that holds ALLOW_NONE is left as it is and
 // `reset` is true: the controller writes ALLOW_NONE on the last detach, and
 // enrolling past it would admit this node to a volume it no longer uses.
 func updateNodeIPAcl(
-	ctx context.Context, log *logrus.Entry, clnt lb.Client, vid lbResourceID, addrs []string,
+	ctx context.Context, log *logrus.Entry, clnt lb.Client, vid lbResourceID, addrs, stale []string,
 	keepAllowNone bool,
 ) (reset bool, err error) {
 	log = log.WithField("ip-acl-addrs", fmt.Sprintf("%#q", addrs))
@@ -110,7 +119,7 @@ func updateNodeIPAcl(
 		if reset {
 			return nil, nil
 		}
-		ipACL, err := mergeNodeIPAcl(vol.IPAcl, addrs)
+		ipACL, err := mergeNodeIPAcl(vol.IPAcl, addrs, stale)
 		if err != nil {
 			log.WithField("ip-acl-got", fmt.Sprintf("%#q", vol.IPAcl)).
 				Error("can't enroll node addresses in volume IP-ACL")

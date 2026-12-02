@@ -22,22 +22,23 @@ const ipACLStateDir = "/run/lb-csi/ipacl"
 const ipACLStateExt = ".json"
 
 type ipACLVolState struct {
-	VolumeHandle string `json:"volumeHandle"`
-	JWT          string `json:"jwt"`
+	VolumeHandle string   `json:"volumeHandle"`
+	JWT          string   `json:"jwt"`
+	Addrs        []string `json:"addrs,omitempty"`
 }
 
 func (l *ipACLVolList) statePath(uuid guuid.UUID) string {
 	return filepath.Join(l.dir, uuid.String()+ipACLStateExt)
 }
 
-func (l *ipACLVolList) save(vid lbResourceID, jwt string) error {
+func (l *ipACLVolList) save(vid lbResourceID, jwt string, addrs []string) error {
 	if l.dir == "" {
 		return nil
 	}
 	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return err
 	}
-	b, err := json.Marshal(ipACLVolState{VolumeHandle: vid.String(), JWT: jwt})
+	b, err := json.Marshal(ipACLVolState{VolumeHandle: vid.String(), JWT: jwt, Addrs: addrs})
 	if err != nil {
 		return err
 	}
@@ -96,31 +97,31 @@ func (l *ipACLVolList) load() (int, error) {
 			os.Remove(path)
 			continue
 		}
-		vid, jwt, err := readIPAclVolState(path)
+		vid, st, err := readIPAclVolState(path)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", path, errors.Join(err, os.Remove(path))))
 			continue
 		}
-		l.vols[vid.uuid] = &ipACLVol{vid: vid, jwt: jwt}
+		l.vols[vid.uuid] = &ipACLVol{vid: vid, jwt: st.JWT, prev: st.Addrs}
 	}
 	return len(l.vols), errors.Join(errs...)
 }
 
-func readIPAclVolState(path string) (lbResourceID, string, error) {
+func readIPAclVolState(path string) (lbResourceID, ipACLVolState, error) {
+	var st ipACLVolState
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return lbResourceID{}, "", err
+		return lbResourceID{}, st, err
 	}
-	var st ipACLVolState
 	if err := json.Unmarshal(b, &st); err != nil {
-		return lbResourceID{}, "", err
+		return lbResourceID{}, st, err
 	}
 	vid, err := parseCSIResourceID(st.VolumeHandle)
 	if err != nil {
-		return lbResourceID{}, "", err
+		return lbResourceID{}, st, err
 	}
 	if !vid.ipACL || filepath.Base(path) != vid.uuid.String()+ipACLStateExt {
-		return lbResourceID{}, "", fmt.Errorf("volume ID '%s' does not match the file", st.VolumeHandle)
+		return lbResourceID{}, st, fmt.Errorf("volume ID '%s' does not match the file", st.VolumeHandle)
 	}
-	return vid, st.JWT, nil
+	return vid, st, nil
 }

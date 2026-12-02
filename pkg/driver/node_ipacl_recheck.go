@@ -33,6 +33,18 @@ type ipACLVol struct {
 	vid   lbResourceID
 	jwt   string   // empty: use the global JWT, like the stage does.
 	addrs []string // enrolled last; nil until the first enrollment.
+	// prev holds the addresses enrolled before a plugin restart, so the
+	// first re-check can remove the stale ones. `addrs` stays nil, so that
+	// re-check compares against the volume.
+	prev []string
+}
+
+// enrolled returns the addresses this node enrolled last, if known.
+func (v *ipACLVol) enrolled() []string {
+	if v.addrs != nil {
+		return v.addrs
+	}
+	return v.prev
 }
 
 // ipACLVolList holds the IP-ACL volumes staged on this node.
@@ -81,7 +93,7 @@ func (l *ipACLVolList) track(vid lbResourceID, jwt string, addrs []string) error
 		addrs = cur.addrs
 	}
 	l.vols[vid.uuid] = &ipACLVol{vid: vid, jwt: jwt, addrs: addrs}
-	return l.save(vid, jwt)
+	return l.save(vid, jwt, addrs)
 }
 
 func (l *ipACLVolList) untrack(uuid guuid.UUID) error {
@@ -105,12 +117,14 @@ func (l *ipACLVolList) list() []*ipACLVol {
 
 // setAddrs and drop act only if `v` is still the tracked entry: a stage or
 // unstage during a re-check wins over its result.
-func (l *ipACLVolList) setAddrs(v *ipACLVol, addrs []string) {
+func (l *ipACLVolList) setAddrs(v *ipACLVol, addrs []string) error {
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
-	if l.vols[v.vid.uuid] == v {
-		l.vols[v.vid.uuid] = &ipACLVol{vid: v.vid, jwt: v.jwt, addrs: addrs}
+	if l.vols[v.vid.uuid] != v {
+		return nil
 	}
+	l.vols[v.vid.uuid] = &ipACLVol{vid: v.vid, jwt: v.jwt, addrs: addrs}
+	return l.save(v.vid, v.jwt, addrs)
 }
 
 func (l *ipACLVolList) drop(v *ipACLVol) error {
@@ -252,7 +266,13 @@ func (d *Driver) recheckVolIPAcl(
 	if !d.ipACLVols.tracked(v) {
 		return
 	}
-	reset, err := d.recheckUpdate(ctx, log, clnt, v.vid, v.jwt, addrs)
+	var stale []string
+	for _, a := range v.enrolled() {
+		if !strlist.Contains(addrs, a) {
+			stale = append(stale, a)
+		}
+	}
+	reset, err := d.recheckUpdate(ctx, log, clnt, v.vid, v.jwt, addrs, stale)
 	if v.jwt != "" && jwtRejected(err) {
 		if d.globalJWT() == "" {
 			log.WithError(err).Error("node-stage JWT rejected and no global JWT set, " +
@@ -260,7 +280,7 @@ func (d *Driver) recheckVolIPAcl(
 			return
 		}
 		log.WithError(err).Error("node-stage JWT rejected, retrying with the global JWT")
-		reset, err = d.recheckUpdate(ctx, log, clnt, v.vid, "", addrs)
+		reset, err = d.recheckUpdate(ctx, log, clnt, v.vid, "", addrs, stale)
 	}
 	switch {
 	case status.Code(err) == codes.NotFound:
@@ -272,20 +292,26 @@ func (d *Driver) recheckVolIPAcl(
 		d.dropIPAclVol(log, v)
 		log.Info("volume IP-ACL reset, IP-ACL re-check stopped")
 	default:
-		d.ipACLVols.setAddrs(v, addrs)
-		log.WithField("ip-acl-addrs", fmt.Sprintf("%#q", addrs)).
-			Info("node data-path addresses enrolled in volume IP-ACL")
+		if err := d.ipACLVols.setAddrs(v, addrs); err != nil {
+			log.WithError(err).Warn("failed to save IP-ACL re-check entry, " +
+				"a plugin restart keeps the stale addresses in the volume IP-ACL")
+		}
+		log.WithFields(logrus.Fields{
+			"ip-acl-addrs":   fmt.Sprintf("%#q", addrs),
+			"ip-acl-removed": fmt.Sprintf("%#q", stale),
+		}).Info("node data-path addresses enrolled in volume IP-ACL")
 	}
 }
 
 // recheckUpdate updates the volume IP-ACL with `jwt`, or with the global JWT
 // if it is empty.
 func (d *Driver) recheckUpdate(
-	ctx context.Context, log *logrus.Entry, clnt lb.Client, vid lbResourceID, jwt string, addrs []string,
+	ctx context.Context, log *logrus.Entry, clnt lb.Client, vid lbResourceID, jwt string,
+	addrs, stale []string,
 ) (reset bool, err error) {
 	vctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(jwt)), ipACLRecheckTimeout)
 	defer cancel()
-	return updateNodeIPAcl(vctx, log, clnt, vid, addrs, true)
+	return updateNodeIPAcl(vctx, log, clnt, vid, addrs, stale, true)
 }
 
 func (d *Driver) dropIPAclVol(log *logrus.Entry, v *ipACLVol) {
