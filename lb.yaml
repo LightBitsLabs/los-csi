@@ -1,5 +1,9 @@
 los-csi:
   lb-csi-plugin:
+    # Runs on the host and not through dockerize, as the lbv2.yaml components do. The
+    # image is built with docker, and the host has the full environment of the caller
+    # (WORKFLOW_RUN_ID, EXTERNAL_IMAGE_REPO_PREFIX), which sets where the image goes.
+    lbyaml_v2: true
     build:
       - make -f Makefile.lb docker-build docker-bundle
     install:
@@ -7,6 +11,8 @@ los-csi:
     checkin:
       - make -f Makefile.lb checkin
     deps:
+      - env://WORKFLOW_RUN_ID
+      - env://EXTERNAL_IMAGE_REPO_PREFIX
       - file://Makefile
       - file://Makefile.lb
       - file://main.go
@@ -20,6 +26,10 @@ los-csi:
       - file://go.sum
       - file://lb.yaml
   lb-csi-plugin-ubi9:
+    # Runs on the host and not through dockerize, as the lbv2.yaml components do. The
+    # image is built with docker, and the host has the full environment of the caller
+    # (WORKFLOW_RUN_ID, EXTERNAL_IMAGE_REPO_PREFIX), which sets where the image goes.
+    lbyaml_v2: true
     build:
       - make -f Makefile.lb docker-build-ubi9 docker-bundle-ubi9
     install:
@@ -27,6 +37,8 @@ los-csi:
     checkin:
       - make -f Makefile.lb checkin-ubi9
     deps:
+      - env://WORKFLOW_RUN_ID
+      - env://EXTERNAL_IMAGE_REPO_PREFIX
       - file://Makefile
       - file://Makefile.lb
       - file://main.go
@@ -40,9 +52,15 @@ los-csi:
       - file://go.sum
       - file://lb.yaml
   lb-csi-bundle:
+    # Runs on the host and not through dockerize, as the lbv2.yaml components do. The
+    # image is built with docker, and the host has the full environment of the caller
+    # (WORKFLOW_RUN_ID, EXTERNAL_IMAGE_REPO_PREFIX), which sets where the image goes.
+    lbyaml_v2: true
     build:
       - make -f Makefile.lb docker-bundle
     deps:
+      - env://WORKFLOW_RUN_ID
+      - env://EXTERNAL_IMAGE_REPO_PREFIX
       - file://Makefile
       - file://Makefile.lb
       - file://main.go

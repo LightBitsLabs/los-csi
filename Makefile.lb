@@ -3,7 +3,29 @@
 
 include $(WORKSPACE_TOP)/common/Makefile.env
 DEFAULT_DOCKER_REGISTRY := pulp-registry.lab.lightbitslabs.com
-DOCKER_REGISTRY := $(or $(DOCKER_REGISTRY),$(DEFAULT_DOCKER_REGISTRY))
+
+# Where the plugin images go.
+# - DOCKER_REGISTRY given by the caller (a release build): that registry,
+#   pushed with a plain docker push, as before.
+# - Not given (a CI or development build): the prefix of lb-image, which is
+#   <registry>/ci-run-<WORKFLOW_RUN_ID> for a CI run and a path of this
+#   workspace when there is no run id. The main Makefile takes the part after
+#   the host as the organization, so the images are <prefix>/lb-csi-plugin and,
+#   in the helm chart, <prefix>/lb-nvme-discovery-client. The nightly retention
+#   removes the CI images, and lb-image sets the labels that it reads.
+# - ORGANIZATION given with no DOCKER_REGISTRY: the caller sets the image path,
+#   so the prefix of lb-image cannot be used. The default registry host and a
+#   plain docker push apply, as before.
+# The sidecar images are third-party images and stay on the registry host.
+LB_IMAGE := $(WORKSPACE_TOP)/light-app/pulp/pulp-admin/lb-image
+ifeq ($(strip $(DOCKER_REGISTRY)),)
+ifeq ($(strip $(ORGANIZATION)),)
+DOCKER_REGISTRY := $(shell $(LB_IMAGE) prefix 2>/dev/null)
+PUSH_WITH_LB_IMAGE := true
+else
+DOCKER_REGISTRY := $(DEFAULT_DOCKER_REGISTRY)
+endif
+endif
 SIDECAR_DOCKER_REGISTRY := $(or $(SIDECAR_DOCKER_REGISTRY),$(DEFAULT_DOCKER_REGISTRY))
 
 REPO_NAME = los-csi
@@ -21,6 +43,24 @@ BUILD_FLAGS := DOCKER_REGISTRY=$(DOCKER_REGISTRY) \
 	HELM_CHART_REPOSITORY_USERNAME=$(HELM_CHART_REPOSITORY_USERNAME) \
 	HELM_CHART_REPOSITORY_PASSWORD=$(HELM_CHART_REPOSITORY_PASSWORD)
 
+# $(call push_image,<IMG or IMG_UBI>,<push-image or push-image-ubi9>): push the
+# image that the main Makefile names. Through lb-image the component is the
+# image path after the prefix.
+ifeq ($(PUSH_WITH_LB_IMAGE),true)
+define push_image
+	@test -n "$(DOCKER_REGISTRY)" || { echo 'no image prefix: run "source ./env" in the workspace, or give DOCKER_REGISTRY' >&2; exit 1; }
+	$(BUILD_FLAGS) $(MAKE) -f Makefile login-to-pulp-registry
+	img=$$($(BUILD_FLAGS) $(MAKE) -s --no-print-directory -f Makefile print-$(1)) && \
+	ref=$${img#$(DOCKER_REGISTRY)/} && \
+	test "$$ref" != "$$img" || { echo "image $$img is not under the prefix $(DOCKER_REGISTRY)" >&2; exit 1; } && \
+	$(LB_IMAGE) push "$${ref%:*}" "$${ref##*:}"
+endef
+else
+define push_image
+	$(BUILD_FLAGS) $(MAKE) -f Makefile $(2)
+endef
+endif
+
 .PHONY: all checkout_deps build clean install_dir install checkin
 
 all: docker-build docker-bundle install
@@ -35,12 +75,12 @@ install_dir:
 	$(Q)mkdir -p $(INSTALL_PATH)
 
 install: |install_dir
-	$(BUILD_FLAGS) $(MAKE) -f Makefile push-image
+	$(call push_image,IMG,push-image)
 	cp -r deploy $(INSTALL_PATH)/
 	$(call save_manifest,$(REPO_NAME):lb-csi-plugin,$(INSTALL_PATH))
 
 install-ubi9: |install_dir
-	$(BUILD_FLAGS) $(MAKE) -f Makefile push-image-ubi9
+	$(call push_image,IMG_UBI,push-image-ubi9)
 	cp -r deploy $(INSTALL_PATH)/
 	$(call save_manifest,$(REPO_NAME):lb-csi-plugin-ubi9,$(INSTALL_PATH))
 
