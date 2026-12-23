@@ -48,7 +48,6 @@ BUILD_FLAGS := DOCKER_REGISTRY=$(DOCKER_REGISTRY) \
 # image path after the prefix.
 ifeq ($(PUSH_WITH_LB_IMAGE),true)
 define push_image
-	@test -n "$(DOCKER_REGISTRY)" || { echo 'no image prefix: run "source ./env" in the workspace, or give DOCKER_REGISTRY' >&2; exit 1; }
 	$(BUILD_FLAGS) $(MAKE) -f Makefile login-to-pulp-registry
 	img=$$($(BUILD_FLAGS) $(MAKE) -s --no-print-directory -f Makefile print-$(1)) && \
 	ref=$${img#$(DOCKER_REGISTRY)/} && \
@@ -60,6 +59,24 @@ define push_image
 	$(BUILD_FLAGS) $(MAKE) -f Makefile $(2)
 endef
 endif
+
+.DEFAULT_GOAL := all
+
+# The names below come from the prefix. With no prefix the main Makefile would
+# print the old fixed path, so stop here and let lb-image say what is wrong.
+.PHONY: verify-image-prefix
+verify-image-prefix:
+	@test -n "$(DOCKER_REGISTRY)" || { $(LB_IMAGE) prefix >/dev/null; \
+		echo 'no image prefix (see the message above): correct the environment ("source ./env" in the workspace), or give DOCKER_REGISTRY' >&2; exit 1; }
+
+# The image names, for the tests.
+print-%:
+	$(Q)$(BUILD_FLAGS) $(MAKE) -s --no-print-directory -f Makefile "$@"
+
+print-IMG print-IMG_UBI: verify-image-prefix
+print-FULL_REPO_NAME print-FULL_REPO_NAME_WITH_TAG print-FULL_REPO_NAME_WITH_TAG_UBI: verify-image-prefix
+print-DISCOVERY_CLIENT_FULL_REPO_NAME print-DISCOVERY_CLIENT_FULL_REPO_NAME_WITH_TAG: verify-image-prefix
+print-DISCOVERY_CLIENT_FULL_REPO_NAME_WITH_TAG_UBI: verify-image-prefix
 
 .PHONY: all checkout_deps build clean install_dir install checkin
 
@@ -74,12 +91,19 @@ clean:
 install_dir:
 	$(Q)mkdir -p $(INSTALL_PATH)
 
-install: |install_dir
+.PHONY: push-image push-image-ubi9 docker-push docker-push-ubi9
+push-image docker-push: verify-image-prefix
+	$(call push_image,IMG,push-image)
+
+push-image-ubi9 docker-push-ubi9: verify-image-prefix
+	$(call push_image,IMG_UBI,push-image-ubi9)
+
+install: verify-image-prefix |install_dir
 	$(call push_image,IMG,push-image)
 	cp -r deploy $(INSTALL_PATH)/
 	$(call save_manifest,$(REPO_NAME):lb-csi-plugin,$(INSTALL_PATH))
 
-install-ubi9: |install_dir
+install-ubi9: verify-image-prefix |install_dir
 	$(call push_image,IMG_UBI,push-image-ubi9)
 	cp -r deploy $(INSTALL_PATH)/
 	$(call save_manifest,$(REPO_NAME):lb-csi-plugin-ubi9,$(INSTALL_PATH))

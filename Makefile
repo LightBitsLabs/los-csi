@@ -214,6 +214,8 @@ snapshot-controller-manifests: verify_image_registry deploy/k8s
 # pod DC), plus the NVMe in-band auth flavor for the versions it ships on.
 # the rendered content is version-independent since 1.21; the per-version
 # names are kept so existing automation keeps working.
+# the image values start with the organization, so imageRegistry is the registry
+# host only, also when DOCKER_REGISTRY is <host>/<organization>.
 K8S_MANIFEST_VERSIONS := 1.33 1.34 1.35 1.36 1.37
 K8S_IBA_MANIFEST_VERSIONS := 1.33 1.35 1.36 1.37
 
@@ -225,7 +227,7 @@ lb-csi-manifests: verify_image_registry deploy/k8s
 			--set enableSnapshot=true \
 			--set discoveryClientInContainer=false \
 			--set kubeVersion=v$$v \
-			--set imageRegistry=$(DOCKER_REGISTRY) \
+			--set imageRegistry=$(_REGISTRY_HOSTNAME_PART) \
 			--set sidecarImageRegistry=$(SIDECAR_DOCKER_REGISTRY) \
 			--set image=$(FULL_REPO_NAME_WITH_TAG) > deploy/k8s/lb-csi-plugin-k8s-v$$v.yaml; \
 		helm template deploy/helm/lb-csi/ \
@@ -233,7 +235,7 @@ lb-csi-manifests: verify_image_registry deploy/k8s
 			--set allowExpandVolume=true \
 			--set enableSnapshot=true \
 			--set kubeVersion=v$$v \
-			--set imageRegistry=$(DOCKER_REGISTRY) \
+			--set imageRegistry=$(_REGISTRY_HOSTNAME_PART) \
 			--set sidecarImageRegistry=$(SIDECAR_DOCKER_REGISTRY) \
 			--set image=$(FULL_REPO_NAME_WITH_TAG) \
 			--set discoveryClientImage=$(DISCOVERY_CLIENT_FULL_REPO_NAME_WITH_TAG) > deploy/k8s/lb-csi-plugin-k8s-v$$v-dc.yaml; \
@@ -245,7 +247,7 @@ lb-csi-manifests: verify_image_registry deploy/k8s
 			--set enableSnapshot=true \
 			--set inBandAuth=true \
 			--set kubeVersion=v$$v \
-			--set imageRegistry=$(DOCKER_REGISTRY) \
+			--set imageRegistry=$(_REGISTRY_HOSTNAME_PART) \
 			--set sidecarImageRegistry=$(SIDECAR_DOCKER_REGISTRY) \
 			--set image=$(FULL_REPO_NAME_WITH_TAG) \
 			--set discoveryClientImage=$(DISCOVERY_CLIENT_FULL_REPO_NAME_WITH_TAG) > deploy/k8s/lb-csi-plugin-k8s-v$$v-dc-iba.yaml; \
