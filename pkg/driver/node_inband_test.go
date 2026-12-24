@@ -369,6 +369,7 @@ func TestNodeStageInBandAuthMismatchLeavesIPAclAlone(t *testing.T) {
 			})
 			require.Equal(t, codes.FailedPrecondition, status.Code(err), "got: %v", err)
 			clnt.AssertNotCalled(t, "UpdateVolume", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			require.Empty(t, d.ipACLVols.list(), "a failed stage must not track the volume")
 		})
 	}
 }

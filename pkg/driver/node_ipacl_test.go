@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lightbitslabs/los-csi/pkg/lb"
+	"github.com/lightbitslabs/los-csi/pkg/util/strlist"
 )
 
 func TestMergeNodeIPAcl(t *testing.T) {
@@ -22,6 +23,7 @@ func TestMergeNodeIPAcl(t *testing.T) {
 		name   string
 		cur    []string
 		addrs  []string
+		stale  []string
 		result []string
 		errStr string
 	}{
@@ -76,10 +78,37 @@ func TestMergeNodeIPAcl(t *testing.T) {
 			cur:   manyAddrs,
 			addrs: manyAddrs[:2],
 		},
+		{
+			name:   "stale node address is replaced, other addresses stay",
+			cur:    []string{"10.0.0.1", "10.0.0.2"},
+			addrs:  []string{"10.0.0.3"},
+			stale:  []string{"10.0.0.1"},
+			result: []string{"10.0.0.2", "10.0.0.3"},
+		},
+		{
+			name:   "stale address is removed when the new one is already in",
+			cur:    []string{"10.0.0.1", "10.0.0.2"},
+			addrs:  []string{"10.0.0.2"},
+			stale:  []string{"10.0.0.1"},
+			result: []string{"10.0.0.2"},
+		},
+		{
+			name:   "stale address removal makes room at the cap",
+			cur:    manyAddrs,
+			addrs:  []string{"10.0.1.1"},
+			stale:  manyAddrs[:1],
+			result: strlist.CopyUniqueSorted(append(append([]string{}, manyAddrs[1:]...), "10.0.1.1")),
+		},
+		{
+			name:  "stale address already gone is a no-op",
+			cur:   []string{"10.0.0.2"},
+			addrs: []string{"10.0.0.2"},
+			stale: []string{"10.0.0.1"},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res, err := mergeNodeIPAcl(tc.cur, tc.addrs)
+			res, err := mergeNodeIPAcl(tc.cur, tc.addrs, tc.stale)
 			if tc.errStr != "" {
 				require.ErrorContains(t, err, tc.errStr)
 				return

@@ -86,7 +86,7 @@ func (d *Driver) ControllerGetCapabilities(
 	// the whole secrets/credentials story both in CSI and K8s could
 	// certainly use some fixing...
 	caps := capsCache
-	if d.jwt != "" {
+	if d.globalJWT() != "" {
 		caps = append([]*csi.ControllerServiceCapability{
 			&csi.ControllerServiceCapability{ //nolint:gofumpt // tool version diffs
 				Type: &csi.ControllerServiceCapability_Rpc{
