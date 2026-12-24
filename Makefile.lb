@@ -69,9 +69,14 @@ verify-image-prefix:
 	@test -n "$(DOCKER_REGISTRY)" || { $(LB_IMAGE) prefix >/dev/null; \
 		echo 'no image prefix (see the message above): correct the environment ("source ./env" in the workspace), or give DOCKER_REGISTRY' >&2; exit 1; }
 
-# The image names, for the tests.
+# The image names, for the tests. Always silent: a caller captures the output, and
+# the command line has the password of the helm repository.
 print-%:
-	$(Q)$(BUILD_FLAGS) $(MAKE) -s --no-print-directory -f Makefile "$@"
+	@$(BUILD_FLAGS) $(MAKE) -s --no-print-directory -f Makefile "$@"
+
+.PHONY: image_tag full_image_tag
+image_tag full_image_tag: verify-image-prefix
+	@$(BUILD_FLAGS) $(MAKE) -s --no-print-directory -f Makefile "$@"
 
 print-IMG print-IMG_UBI: verify-image-prefix
 print-FULL_REPO_NAME print-FULL_REPO_NAME_WITH_TAG print-FULL_REPO_NAME_WITH_TAG_UBI: verify-image-prefix
