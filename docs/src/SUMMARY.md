@@ -55,6 +55,7 @@
   - [Upgrade LB CSI](upgrade/upgrade-lb-csi.md)
 - [Extend Lightbits Cluster](extend_lightos_cluster.md)
 - [Host Side Encryption](host-side-encryption.md)
+- [Lightbits ICM as the Management Endpoint](lightbits_icm.md)
 - [External References](external_references.md)
 ---
 [About Lightbits Labs](about.md)
