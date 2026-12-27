@@ -34,11 +34,16 @@ const reapNode = "worker-3.node"
 // fakeAttachments serves `cached` and `fresh` lists. attachments in `gone`
 // are no longer held by the API server.
 type fakeAttachments struct {
-	cached, fresh       []nodeAttachment
-	cachedErr, freshErr error
-	gone                map[string]bool
-	stillErr            error
-	freshLists          int
+	cached, fresh           []nodeAttachment
+	cachedErr, freshErr     error
+	unsynced                bool
+	gone                    map[string]bool
+	stillErr                error
+	cachedLists, freshLists int
+}
+
+func (f *fakeAttachments) HasSynced() bool {
+	return !f.unsynced
 }
 
 func (f *fakeAttachments) Attachments(_ context.Context, _ string, fresh bool) ([]nodeAttachment, error) {
@@ -46,11 +51,12 @@ func (f *fakeAttachments) Attachments(_ context.Context, _ string, fresh bool) (
 		f.freshLists++
 		return f.fresh, f.freshErr
 	}
+	f.cachedLists++
 	return f.cached, f.cachedErr
 }
 
-func (f *fakeAttachments) StillAttached(_ context.Context, name string) (bool, error) {
-	return !f.gone[name], f.stillErr
+func (f *fakeAttachments) StillAttached(_ context.Context, att nodeAttachment) (bool, error) {
+	return !f.gone[att.name], f.stillErr
 }
 
 // synced serves the same attachments from the cache and the API server.
@@ -254,6 +260,20 @@ func TestReapKeepsWithoutFreshList(t *testing.T) {
 	require.NoError(t, d.reapTrustedHost(context.Background(), clnt, d.log, self, reapNode))
 	require.Zero(t, att.freshLists, "a confirmed cached holder must spare the full list")
 	clnt.AssertNotCalled(t, "DeleteTrustedHost", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestReapListsOnceBeforeSync(t *testing.T) {
+	const ep = "10.0.0.1:443"
+	self := mkReapVid(t, ep, "proj")
+	att := &fakeAttachments{unsynced: true}
+	d := mkReapDriver(att)
+	clnt := &ClientMock{}
+	clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil)
+	clnt.On("DeleteTrustedHost", mock.Anything, reapNode, "proj").Return(nil)
+	require.NoError(t, d.reapTrustedHost(context.Background(), clnt, d.log, self, reapNode))
+	require.Zero(t, att.cachedLists, "an unsynced cache must not be read")
+	require.Equal(t, 1, att.freshLists)
+	clnt.AssertExpectations(t)
 }
 
 // a pod with two volumes: the trusted host must stay while either volume is
@@ -476,14 +496,29 @@ func TestK8sNodeAttachmentsCacheUse(t *testing.T) {
 }
 
 func TestK8sNodeAttachmentsStillAttached(t *testing.T) {
-	a := &k8sNodeAttachments{cs: fake.NewSimpleClientset(
+	cs := fake.NewSimpleClientset(
 		mkVA("va-live", driverName, reapNode, "pv", false),
 		mkVA("va-detaching", driverName, reapNode, "pv", true),
-	)}
-	for name, exp := range map[string]bool{"va-live": true, "va-detaching": false, "va-gone": false} {
-		got, err := a.StillAttached(context.Background(), name)
-		require.NoError(t, err)
-		require.Equal(t, exp, got, name)
+		mkVA("va-no-pv", driverName, reapNode, "pv-gone", false),
+		mkPV("pv", "h-new"),
+	)
+	a := &k8sNodeAttachments{cs: cs, live: liveVAResolver(cs)}
+	for _, tc := range []struct {
+		name string
+		att  nodeAttachment
+		exp  bool
+	}{
+		{name: "attached", att: nodeAttachment{name: "va-live", volumeID: "h-new"}, exp: true},
+		{name: "PV name reused for another volume", att: nodeAttachment{name: "va-live", volumeID: "h-old"}},
+		{name: "detaching", att: nodeAttachment{name: "va-detaching", volumeID: "h-new"}},
+		{name: "gone", att: nodeAttachment{name: "va-gone", volumeID: "h-new"}},
+		{name: "PV gone", att: nodeAttachment{name: "va-no-pv", volumeID: "h-new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := a.StillAttached(context.Background(), tc.att)
+			require.NoError(t, err)
+			require.Equal(t, tc.exp, got)
+		})
 	}
 }
 
