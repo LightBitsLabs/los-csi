@@ -61,18 +61,21 @@ Future improvements:
 CI and RnD will invoke `Makefile.lb` which will invoke `Makefile` with the `version.py` hash.
 
 ```bash
-dockerize make -f Makefile.lb
+source ../env
+make -f Makefile.lb
 ```
+
+Run it on the host, not through `dockerize`: `dockerize` does not pass the registry variables that the push needs.
 
 This target will invoke `Makefile` with the `version.py` hash.
 
-The result of this build will be a Docker image with the hash number and will be pushed to `lbdocker:5000`
-
-Example tag of a CI/RnD build:
+The result of this build will be a Docker image that is pushed to the internal registry, to a path of the CI run or of the workspace. To see its name:
 
 ```bash
-lbdocker:5000/lb-csi-plugin:7cc463e3ac54
+make -f Makefile.lb print-IMG
 ```
+
+With `DOCKER_REGISTRY` given, the image goes to that registry.
 
 **NOTE:** This build will be for internal use only - not exported to customers.
 
