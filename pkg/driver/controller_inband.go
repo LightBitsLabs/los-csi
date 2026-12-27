@@ -39,12 +39,14 @@ type nodeAttachment struct {
 // for deletion only once the node stopped using the volume, or once it gave
 // up on the node.
 type nodeAttachments interface {
+	// HasSynced reports whether lists that are not fresh come from a cache.
+	HasSynced() bool
 	// Attachments lists the attachments of `nodeID`. unless `fresh` is set,
 	// the list may lag the API server.
 	Attachments(ctx context.Context, nodeID string, fresh bool) ([]nodeAttachment, error)
-	// StillAttached reports whether the API server still holds attachment
-	// `name`.
-	StillAttached(ctx context.Context, name string) (bool, error)
+	// StillAttached reports whether the API server still holds `att`, with
+	// the same volume.
+	StillAttached(ctx context.Context, att nodeAttachment) (bool, error)
 }
 
 // k8sNodeAttachments serves cached lists from informers once they synced,
@@ -106,7 +108,7 @@ func startK8sNodeAttachments(
 func (a *k8sNodeAttachments) Attachments(
 	ctx context.Context, nodeID string, fresh bool,
 ) ([]nodeAttachment, error) {
-	if !fresh && a.hasSynced() {
+	if !fresh && a.HasSynced() {
 		vas, err := a.vas.List(labels.Everything())
 		if err != nil {
 			return nil, fmt.Errorf("failed to list cached VolumeAttachments: %w", err)
@@ -127,19 +129,30 @@ func (a *k8sNodeAttachments) Attachments(
 }
 
 // StillAttached needs no node check: K8s derives a VolumeAttachment name from
-// its volume, attacher and node.
-func (a *k8sNodeAttachments) StillAttached(ctx context.Context, name string) (bool, error) {
-	va, err := a.cs.StorageV1().VolumeAttachments().Get(ctx, name, metav1.GetOptions{})
+// its volume, attacher and node. it reads the PV live too, as the PV cache
+// may still map a reused PV name to its old volume.
+func (a *k8sNodeAttachments) StillAttached(ctx context.Context, att nodeAttachment) (bool, error) {
+	va, err := a.cs.StorageV1().VolumeAttachments().Get(ctx, att.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("failed to get VolumeAttachment %s: %w", name, err)
+		return false, fmt.Errorf("failed to get VolumeAttachment %s: %w", att.name, err)
 	}
-	return va.DeletionTimestamp == nil, nil
+	if va.DeletionTimestamp != nil {
+		return false, nil
+	}
+	id, err := a.live.volumeID(ctx, va)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return id == att.volumeID, nil
 }
 
-func (a *k8sNodeAttachments) hasSynced() bool {
+func (a *k8sNodeAttachments) HasSynced() bool {
 	for _, synced := range a.synced {
 		if !synced() {
 			return false
@@ -351,51 +364,60 @@ func (d *Driver) reapTrustedHost(
 }
 
 // trustedHostHeld reports whether a volume other than `vid`, of the same LB
-// cluster and project, is attached to `nodeID`. a holder found in the cache
-// counts once the API server confirms its attachment. the node is taken for
-// idle only on a fresh list, so an attachment the cache has not seen yet
-// keeps the trusted host.
+// cluster and project, is attached to `nodeID`. the node is taken for idle
+// only on a fresh list, so an attachment the cache has not seen yet keeps the
+// trusted host.
 func trustedHostHeld(
 	ctx context.Context, clnt lb.Client, log *logrus.Entry,
 	att nodeAttachments, vid lbResourceID, nodeID string,
 ) (bool, error) {
-	var holder string
+	if att.HasSynced() {
+		held, err := cachedTrustedHostHeld(ctx, clnt, log, att, vid, nodeID)
+		if err != nil || held {
+			return held, err
+		}
+	}
+	atts, err := att.Attachments(ctx, nodeID, true)
+	if err != nil {
+		return false, err
+	}
+	holder, err := trustedHostHolder(ctx, clnt, vid, atts)
+	return holder != nil, err
+}
+
+// cachedTrustedHostHeld finds a holder in the cache, which counts once the
+// API server confirms it. an unusable cache reads as no holder.
+func cachedTrustedHostHeld(
+	ctx context.Context, clnt lb.Client, log *logrus.Entry,
+	att nodeAttachments, vid lbResourceID, nodeID string,
+) (bool, error) {
+	var holder *nodeAttachment
 	atts, err := att.Attachments(ctx, nodeID, false)
 	if err == nil {
 		holder, err = trustedHostHolder(ctx, clnt, vid, atts)
 	}
 	if err != nil {
 		log.WithError(err).Debug("cached node attachments unusable")
+		return false, nil
 	}
-	if holder != "" {
-		live, err := att.StillAttached(ctx, holder)
-		if err != nil {
-			return false, err
-		}
-		if live {
-			return true, nil
-		}
+	if holder == nil {
+		return false, nil
 	}
-
-	atts, err = att.Attachments(ctx, nodeID, true)
-	if err != nil {
-		return false, err
-	}
-	holder, err = trustedHostHolder(ctx, clnt, vid, atts)
-	return holder != "", err
+	return att.StillAttached(ctx, *holder)
 }
 
 // trustedHostHolder returns the attachment in `atts` of a volume other than
-// `vid` on the same LB cluster and project, or "" if there is none. a node's
+// `vid` on the same LB cluster and project, or nil if there is none. a node's
 // trusted host serves a single project, so volumes of other projects never
 // hold it.
 func trustedHostHolder(
 	ctx context.Context, clnt lb.Client, vid lbResourceID, atts []nodeAttachment,
-) (string, error) {
-	for _, a := range atts {
+) (*nodeAttachment, error) {
+	for i := range atts {
+		a := &atts[i]
 		other, err := parseCSIResourceID(a.volumeID)
 		if err != nil {
-			return "", fmt.Errorf("unparsable volume ID on VolumeAttachment %s: %w", a.name, err)
+			return nil, fmt.Errorf("unparsable volume ID on VolumeAttachment %s: %w", a.name, err)
 		}
 		if other.projName != vid.projName || other.uuid == vid.uuid {
 			continue
@@ -404,13 +426,13 @@ func trustedHostHolder(
 		// what places it here, whatever mgmt endpoints its StorageClass lists.
 		_, err = clnt.GetVolume(ctx, other.uuid, other.projName)
 		if err == nil {
-			return a.name, nil
+			return a, nil
 		}
 		if !isStatusNotFound(err) {
-			return "", err
+			return nil, err
 		}
 	}
-	return "", nil
+	return nil, nil
 }
 
 func reapFailed(log *logrus.Entry, err error, what string) error {
