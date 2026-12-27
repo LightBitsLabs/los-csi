@@ -333,7 +333,7 @@ func (d *Driver) reapTrustedHost(
 	log = log.WithField("trusted-host", nodeID)
 
 	cictx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	ci, err := clnt.GetClusterInfo(cictx)
+	ci, err := volClusterInfo(cictx, clnt, vid)
 	cancel()
 	if err != nil {
 		return reapFailed(log, err, "failed to get cluster info")

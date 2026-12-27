@@ -104,7 +104,7 @@ func (d *Driver) lbVolEligible(
 func queryLBforTargetEnv(
 	ctx context.Context, log *logrus.Entry, clnt lb.Client, vid lbResourceID,
 ) (*backend.TargetEnv, error) {
-	ci, err := clnt.GetClusterInfo(ctx)
+	ci, err := volClusterInfo(ctx, clnt, vid)
 	if err != nil {
 		return nil, mungeLBErr(log, err, "failed to get info from LB cluster at '%s'",
 			vid.mgmtEPs[0])
@@ -286,7 +286,7 @@ func (d *Driver) NodeStageVolume(
 	// staging requests from some COs arrive with no deadline, so cap the
 	// cluster-info fetch locally instead of waiting on the caller.
 	cictx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	ci, err := clnt.GetClusterInfo(cictx)
+	ci, err := volClusterInfo(cictx, clnt, vid)
 	cancel()
 	if err != nil {
 		return nil, mungeLBErr(log, err, "failed to get info from LB cluster at '%s'",

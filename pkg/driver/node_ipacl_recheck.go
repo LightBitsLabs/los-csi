@@ -182,7 +182,7 @@ func (d *Driver) recheckClusterIPAcl(ctx context.Context, vols []*ipACLVol) {
 		"mgmt-ep": vid.mgmtEPs,
 	})
 
-	clnt, ci, err := d.recheckClusterInfo(ctx, vols)
+	clnt, ci, shared, err := d.recheckClusterInfo(ctx, vols)
 	if err != nil {
 		log.WithError(err).Warn("failed to get LB cluster info")
 		return
@@ -195,11 +195,35 @@ func (d *Driver) recheckClusterIPAcl(ctx context.Context, vols []*ipACLVol) {
 		return
 	}
 
-	for _, v := range vols {
-		if !strlist.AreEqual(v.addrs, addrs) {
-			d.recheckVolIPAcl(ctx, log, clnt, v, addrs)
+	for i, v := range vols {
+		vaddrs := addrs
+		// behind Lightbits ICM the volumes of one management endpoint can
+		// live on different LB clusters, each reached from its own node
+		// addresses: `ci` only describes the cluster of the first volume.
+		if !shared && i > 0 {
+			vaddrs, err = d.recheckVolAddrs(ctx, clnt, v)
+			if err != nil {
+				log.WithError(err).WithField("vol-uuid", v.vid.uuid).
+					Warn("failed to derive node data-path addresses")
+				continue
+			}
+		}
+		if !strlist.AreEqual(v.addrs, vaddrs) {
+			d.recheckVolIPAcl(ctx, log, clnt, v, vaddrs)
 		}
 	}
+}
+
+// recheckVolAddrs derives the node's data-path addresses towards the LB
+// cluster that holds `v`.
+func (d *Driver) recheckVolAddrs(ctx context.Context, clnt lb.Client, v *ipACLVol) ([]string, error) {
+	cctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(v.jwt)), ipACLRecheckTimeout)
+	defer cancel()
+	ci, err := volClusterInfo(cctx, clnt, v.vid)
+	if err != nil {
+		return nil, err
+	}
+	return nodeDataPathAddrs(ci, v.vid)
 }
 
 func jwtRejected(err error) bool {
@@ -213,7 +237,7 @@ func jwtRejected(err error) bool {
 // before the others.
 func (d *Driver) recheckClusterInfo(
 	ctx context.Context, vols []*ipACLVol,
-) (lb.Client, *lb.ClusterInfo, error) {
+) (lb.Client, *lb.ClusterInfo, bool, error) {
 	jwts := make([]string, 0, len(vols)+1)
 	for _, v := range vols {
 		jwts = append(jwts, v.jwt)
@@ -230,32 +254,33 @@ func (d *Driver) recheckClusterInfo(
 		tried[jwt] = true
 		var clnt lb.Client
 		var ci *lb.ClusterInfo
-		clnt, ci, err = d.getClusterInfo(ctx, vols[0].vid, jwt)
+		var shared bool
+		clnt, ci, shared, err = d.getClusterInfo(ctx, vols[0].vid, jwt)
 		if err == nil {
-			return clnt, ci, nil
+			return clnt, ci, shared, nil
 		}
 		if !jwtRejected(err) {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 	}
-	return nil, nil, err
+	return nil, nil, false, err
 }
 
 func (d *Driver) getClusterInfo(
 	ctx context.Context, vid lbResourceID, jwt string,
-) (lb.Client, *lb.ClusterInfo, error) {
+) (lb.Client, *lb.ClusterInfo, bool, error) {
 	cctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(jwt)), ipACLRecheckTimeout)
 	defer cancel()
 	clnt, err := d.GetLBClient(cctx, vid.mgmtEPs, vid.scheme)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	ci, err := clnt.GetClusterInfo(cctx)
+	ci, shared, err := volClusterInfoShared(cctx, clnt, vid)
 	if err != nil {
 		d.PutLBClient(clnt)
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return clnt, ci, nil
+	return clnt, ci, shared, nil
 }
 
 func (d *Driver) recheckVolIPAcl(

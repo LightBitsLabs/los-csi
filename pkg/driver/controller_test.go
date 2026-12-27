@@ -78,8 +78,8 @@ func (m *ClientMock) GetCluster(ctx context.Context) (*lb.Cluster, error) {
 	return args.Get(0).(*lb.Cluster), args.Error(1)
 }
 
-func (m *ClientMock) GetClusterInfo(ctx context.Context) (*lb.ClusterInfo, error) {
-	args := m.Called(ctx)
+func (m *ClientMock) GetClusterInfo(ctx context.Context, clusterID string) (*lb.ClusterInfo, error) {
+	args := m.Called(ctx, clusterID)
 	return args.Get(0).(*lb.ClusterInfo), args.Error(1)
 }
 

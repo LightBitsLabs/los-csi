@@ -45,7 +45,7 @@ func mkRecheckClient(ep string) *ClientMock {
 	clnt.On("Targets").Return(ep).Maybe()
 	clnt.On("Close").Return().Maybe()
 	clnt.On("RemoteOk", mock.Anything).Return(nil).Maybe()
-	clnt.On("GetClusterInfo", mock.Anything).
+	clnt.On("GetClusterInfo", mock.Anything, "").
 		Return(&lb.ClusterInfo{NvmeEndpoints: []string{loopbackAddr + ":4420"}}, nil).Once()
 	return clnt
 }
@@ -350,15 +350,15 @@ func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
 			clnt.On("Close").Return().Maybe()
 			clnt.On("RemoteOk", mock.Anything).Return(nil).Maybe()
 			found := &lb.ClusterInfo{NvmeEndpoints: []string{loopbackAddr + ":4420"}}
-			clnt.On("GetClusterInfo", ctxHasJWT("first")).Return((*lb.ClusterInfo)(nil), tc.firstErr).Once()
+			clnt.On("GetClusterInfo", ctxHasJWT("first"), "").Return((*lb.ClusterInfo)(nil), tc.firstErr).Once()
 			switch {
 			case tc.secondErr != nil:
-				clnt.On("GetClusterInfo", ctxHasJWT("second")).Return((*lb.ClusterInfo)(nil), tc.secondErr).Once()
+				clnt.On("GetClusterInfo", ctxHasJWT("second"), "").Return((*lb.ClusterInfo)(nil), tc.secondErr).Once()
 			case tc.wantFound:
-				clnt.On("GetClusterInfo", ctxHasJWT("second")).Return(found, nil).Once()
+				clnt.On("GetClusterInfo", ctxHasJWT("second"), "").Return(found, nil).Once()
 			}
 			if tc.global != "" {
-				clnt.On("GetClusterInfo", ctxHasJWT(tc.global)).Return(found, nil).Once()
+				clnt.On("GetClusterInfo", ctxHasJWT(tc.global), "").Return(found, nil).Once()
 			}
 			d := mkRecheckDriver(clnt)
 			d.jwt.Store(tc.global)
@@ -368,7 +368,7 @@ func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
 				{vid: mkRecheckVid(t, "127.0.0.1:443"), jwt: "second"},
 			}
 
-			got, ci, err := d.recheckClusterInfo(context.Background(), vols)
+			got, ci, _, err := d.recheckClusterInfo(context.Background(), vols)
 
 			clnt.AssertExpectations(t)
 			if !tc.wantFound {
@@ -380,5 +380,38 @@ func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
 			require.NotNil(t, ci)
 			d.PutLBClient(got)
 		})
+	}
+}
+
+// behind Lightbits ICM two volumes of one management endpoint can live on
+// two LB clusters: each must be re-checked against its own cluster.
+func TestRecheckIPAclPerVolumeCluster(t *testing.T) {
+	const ep = "10.0.0.1:443"
+	clusterIDs := []string{guuid.NewString(), guuid.NewString()}
+
+	clnt := &ClientMock{}
+	clnt.On("ID").Return("recheck").Maybe()
+	clnt.On("Targets").Return(ep).Maybe()
+	clnt.On("Close").Return().Maybe()
+	clnt.On("RemoteOk", mock.Anything).Return(nil).Maybe()
+	clnt.On("GetClusterInfo", mock.Anything, "").
+		Return((*lb.ClusterInfo)(nil), errICMNoClusterID).Times(2)
+
+	d := mkRecheckDriver(clnt)
+	for _, clusterID := range clusterIDs {
+		vid := mkRecheckVid(t, ep)
+		require.NoError(t, d.ipACLVols.track(vid, "jwt", []string{loopbackAddr}))
+		clnt.On("GetVolume", mock.Anything, vid.uuid, vid.projName).
+			Return(&lb.Volume{ClusterID: clusterID}, nil).Once()
+		clnt.On("GetClusterInfo", mock.Anything, clusterID).
+			Return(&lb.ClusterInfo{NvmeEndpoints: []string{loopbackAddr + ":4420"}}, nil).Once()
+	}
+	require.Len(t, d.ipACLVols.list(), 2)
+
+	d.recheckIPAcl(context.Background())
+
+	clnt.AssertExpectations(t)
+	for _, v := range d.ipACLVols.list() {
+		require.Equal(t, []string{loopbackAddr}, v.addrs)
 	}
 }
