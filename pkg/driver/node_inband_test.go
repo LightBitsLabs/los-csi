@@ -336,7 +336,7 @@ func TestNodeStageInBandAuthMismatchLeavesIPAclAlone(t *testing.T) {
 			clnt.On("Close").Return()
 			clnt.On("Targets").Return("10.0.0.1:443")
 			clnt.On("RemoteOk", mock.Anything).Return(nil)
-			clnt.On("GetClusterInfo", mock.Anything).Return(&lb.ClusterInfo{
+			clnt.On("GetClusterInfo", mock.Anything, "").Return(&lb.ClusterInfo{
 				UUID:               guuid.New(),
 				InBandAuthEnabled:  tc.clusterIBA,
 				DiscoveryEndpoints: []string{"10.0.0.2:8009"},

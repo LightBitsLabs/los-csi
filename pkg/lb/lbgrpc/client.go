@@ -398,8 +398,8 @@ func (c *Client) RemoteOk(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) GetClusterInfo(ctx context.Context) (*lb.ClusterInfo, error) {
-	cluster, err := c.clnt.GetClusterInfo(ctx, &mgmt.GetClusterRequest{})
+func (c *Client) GetClusterInfo(ctx context.Context, clusterID string) (*lb.ClusterInfo, error) {
+	cluster, err := c.clnt.GetClusterInfo(ctx, &mgmt.GetClusterRequest{ClusterId: clusterID})
 	if err != nil {
 		return nil, err
 	}
@@ -790,6 +790,7 @@ func (c *Client) lbVolumeFromGRPC(
 		SnapshotUUID:       snapUUID,
 		ETag:               vol.ETag,
 		ProjectName:        vol.ProjectName,
+		ClusterID:          vol.ClusterId,
 		QosPolicyName:      vol.QosPolicyName,
 	}, nil
 }

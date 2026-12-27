@@ -105,6 +105,12 @@ type Volume struct {
 
 	ETag        string
 	ProjectName string
+
+	// ClusterID is the UUID of the LB cluster that holds the volume, as the
+	// management endpoint reports it. Lightbits ICM, which serves the volumes
+	// of several clusters through one endpoint, always sets it. empty if the
+	// endpoint doesn't report it.
+	ClusterID string
 }
 
 func (v *Volume) IsAccessible() bool {
@@ -364,7 +370,11 @@ type Client interface {
 
 	RemoteOk(ctx context.Context) error
 	GetCluster(ctx context.Context) (*Cluster, error)
-	GetClusterInfo(ctx context.Context) (*ClusterInfo, error)
+	// GetClusterInfo() describes the LB cluster `clusterID`. with an empty
+	// `clusterID` the management endpoint describes itself, which only an LB
+	// cluster can do: Lightbits ICM serves several clusters and refuses the
+	// call with InvalidArgument unless one of them is named.
+	GetClusterInfo(ctx context.Context, clusterID string) (*ClusterInfo, error)
 	ListNodes(ctx context.Context) ([]*Node, error)
 
 	CreateVolume(ctx context.Context, name string, capacity uint64,

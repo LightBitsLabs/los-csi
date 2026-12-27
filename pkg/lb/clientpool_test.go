@@ -218,7 +218,7 @@ func (c *fakeClient) GetCluster(ctx context.Context) (*lb.Cluster, error) {
 	return nil, nil
 }
 
-func (c *fakeClient) GetClusterInfo(ctx context.Context) (*lb.ClusterInfo, error) {
+func (c *fakeClient) GetClusterInfo(ctx context.Context, clusterID string) (*lb.ClusterInfo, error) {
 	return nil, nil
 }
 

@@ -226,7 +226,7 @@ func TestReapTrustedHost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := mkReapDriver(tc.att)
 			clnt := &ClientMock{}
-			clnt.On("GetClusterInfo", mock.Anything).Return(tc.ci, tc.ciErr).Once()
+			clnt.On("GetClusterInfo", mock.Anything, "").Return(tc.ci, tc.ciErr).Once()
 			for uuid, err := range tc.lookups {
 				vol := &lb.Volume{UUID: uuid}
 				if err != nil {
@@ -255,7 +255,7 @@ func TestReapKeepsWithoutFreshList(t *testing.T) {
 	att := synced(atts(other)...)
 	d := mkReapDriver(att)
 	clnt := &ClientMock{}
-	clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil)
+	clnt.On("GetClusterInfo", mock.Anything, "").Return(authCluster, nil)
 	clnt.On("GetVolume", mock.Anything, other.uuid, "proj").Return(&lb.Volume{}, nil)
 	require.NoError(t, d.reapTrustedHost(context.Background(), clnt, d.log, self, reapNode))
 	require.Zero(t, att.freshLists, "a confirmed cached holder must spare the full list")
@@ -268,7 +268,7 @@ func TestReapListsOnceBeforeSync(t *testing.T) {
 	att := &fakeAttachments{unsynced: true}
 	d := mkReapDriver(att)
 	clnt := &ClientMock{}
-	clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil)
+	clnt.On("GetClusterInfo", mock.Anything, "").Return(authCluster, nil)
 	clnt.On("DeleteTrustedHost", mock.Anything, reapNode, "proj").Return(nil)
 	require.NoError(t, d.reapTrustedHost(context.Background(), clnt, d.log, self, reapNode))
 	require.Zero(t, att.cachedLists, "an unsynced cache must not be read")
@@ -289,7 +289,7 @@ func TestReapPodWithTwoVolumes(t *testing.T) {
 		}
 		d := mkReapDriver(startSyncedAttachments(t, objs...))
 		clnt := &ClientMock{}
-		clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil)
+		clnt.On("GetClusterInfo", mock.Anything, "").Return(authCluster, nil)
 		clnt.On("GetVolume", mock.Anything, mock.Anything, "proj").Return(&lb.Volume{}, nil)
 		clnt.On("DeleteTrustedHost", mock.Anything, reapNode, "proj").Return(nil)
 		require.NoError(t, d.reapTrustedHost(context.Background(), clnt, d.log, detaching, reapNode))
@@ -355,7 +355,7 @@ func TestControllerUnpublishVolumeReapsTrustedHost(t *testing.T) {
 			vol.ProjectName = vid.projName
 			clnt.On("UpdateVolume", mock.Anything, vid.uuid, vid.projName,
 				mock.AnythingOfType("lb.VolumeUpdateHook")).Return(vol, nil).Once()
-			clnt.On("GetClusterInfo", mock.Anything).Return(authCluster, nil).Once()
+			clnt.On("GetClusterInfo", mock.Anything, "").Return(authCluster, nil).Once()
 			clnt.On("DeleteTrustedHost", mock.Anything, reapNode, vid.projName).Return(tc.deleteErr).Once()
 
 			d := mkReapDriver(synced())
