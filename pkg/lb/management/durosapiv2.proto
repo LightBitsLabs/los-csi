@@ -4960,6 +4960,10 @@ message EnableClusterEncryptionRequest {
 }
 
 message GetClusterRequest {
+    // clusterId
+    //
+    // UUID of the cluster to describe. Optional on a Lightbits cluster, where it must be the cluster's own UUID. Required by ICM on GetClusterInfo (GET /api/v2/clusterinfo), where it names an attached cluster. A malformed UUID is refused with InvalidArgument (400), and a UUID that names no cluster served here with NotFound (404).
+    string clusterId = 1;
 }
 
 message UpdateNvmeDeviceRequest {
