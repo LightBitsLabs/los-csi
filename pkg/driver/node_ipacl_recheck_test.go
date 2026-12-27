@@ -368,7 +368,7 @@ func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
 				{vid: mkRecheckVid(t, "127.0.0.1:443"), jwt: "second"},
 			}
 
-			got, ci, _, err := d.recheckClusterInfo(context.Background(), vols)
+			got, ci, err := d.recheckClusterInfo(context.Background(), vols)
 
 			clnt.AssertExpectations(t)
 			if !tc.wantFound {
@@ -383,35 +383,124 @@ func TestRecheckClusterInfoTriesEachJWT(t *testing.T) {
 	}
 }
 
-// behind Lightbits ICM two volumes of one management endpoint can live on
-// two LB clusters: each must be re-checked against its own cluster.
-func TestRecheckIPAclPerVolumeCluster(t *testing.T) {
-	const ep = "10.0.0.1:443"
-	clusterIDs := []string{guuid.NewString(), guuid.NewString()}
-
+// mkICMRecheckClient mocks Lightbits ICM, which describes no cluster of its
+// own: the plain GetClusterInfo() is refused.
+func mkICMRecheckClient(ep string) *ClientMock {
 	clnt := &ClientMock{}
 	clnt.On("ID").Return("recheck").Maybe()
 	clnt.On("Targets").Return(ep).Maybe()
 	clnt.On("Close").Return().Maybe()
 	clnt.On("RemoteOk", mock.Anything).Return(nil).Maybe()
 	clnt.On("GetClusterInfo", mock.Anything, "").
-		Return((*lb.ClusterInfo)(nil), errICMNoClusterID).Times(2)
+		Return((*lb.ClusterInfo)(nil), errICMNoClusterID).Once()
+	return clnt
+}
 
+// onHeldVol makes ICM report `vid` on a cluster of its own, reached through
+// the loopback address.
+func onHeldVol(clnt *ClientMock, ctx interface{}, vid lbResourceID) {
+	clusterID := guuid.NewString()
+	clnt.On("GetVolume", ctx, vid.uuid, vid.projName).
+		Return(&lb.Volume{ClusterID: clusterID}, nil).Once()
+	clnt.On("GetClusterInfo", ctx, clusterID).
+		Return(&lb.ClusterInfo{NvmeEndpoints: []string{loopbackAddr + ":4420"}}, nil).Once()
+}
+
+// behind Lightbits ICM two volumes of one management endpoint can live on
+// two LB clusters: each is re-checked against its own cluster. the route
+// lookup gives every loopback target the same source address, so the two
+// clusters can't yield different addresses here: what tells them apart is
+// that each one is asked about, once, by its ID.
+func TestRecheckIPAclPerVolumeCluster(t *testing.T) {
+	const ep = "10.0.0.1:443"
+	clnt := mkICMRecheckClient(ep)
 	d := mkRecheckDriver(clnt)
-	for _, clusterID := range clusterIDs {
+
+	var got [2]*lb.VolumeUpdate
+	for i := range got {
 		vid := mkRecheckVid(t, ep)
-		require.NoError(t, d.ipACLVols.track(vid, "jwt", []string{loopbackAddr}))
-		clnt.On("GetVolume", mock.Anything, vid.uuid, vid.projName).
-			Return(&lb.Volume{ClusterID: clusterID}, nil).Once()
-		clnt.On("GetClusterInfo", mock.Anything, clusterID).
-			Return(&lb.ClusterInfo{NvmeEndpoints: []string{loopbackAddr + ":4420"}}, nil).Once()
+		require.NoError(t, d.ipACLVols.track(vid, "jwt", []string{"10.0.0.9"}))
+		onHeldVol(clnt, mock.Anything, vid)
+		onUpdateVolume(clnt, vid, []string{"10.0.0.9"}, nil, &got[i])
 	}
-	require.Len(t, d.ipACLVols.list(), 2)
 
 	d.recheckIPAcl(context.Background())
 
 	clnt.AssertExpectations(t)
+	for i := range got {
+		require.Equal(t, []string{loopbackAddr}, got[i].IPAcl)
+	}
 	for _, v := range d.ipACLVols.list() {
 		require.Equal(t, []string{loopbackAddr}, v.addrs)
+	}
+}
+
+// behind Lightbits ICM a volume that was deleted is no longer tracked, and
+// the other volumes of the endpoint are still re-checked, whichever of them
+// comes first. a cluster ICM no longer knows keeps its volume tracked.
+func TestRecheckIPAclPerVolumeFailure(t *testing.T) {
+	const ep = "10.0.0.1:443"
+	clnt := mkICMRecheckClient(ep)
+	d := mkRecheckDriver(clnt)
+
+	deleted := mkRecheckVid(t, ep)
+	require.NoError(t, d.ipACLVols.track(deleted, "jwt", []string{"10.0.0.9"}))
+	clnt.On("GetVolume", mock.Anything, deleted.uuid, deleted.projName).
+		Return((*lb.Volume)(nil), status.Error(codes.NotFound, "no such volume")).Once()
+
+	detached := mkRecheckVid(t, ep)
+	detachedCluster := guuid.NewString()
+	require.NoError(t, d.ipACLVols.track(detached, "jwt", []string{"10.0.0.9"}))
+	clnt.On("GetVolume", mock.Anything, detached.uuid, detached.projName).
+		Return(&lb.Volume{ClusterID: detachedCluster}, nil).Once()
+	clnt.On("GetClusterInfo", mock.Anything, detachedCluster).
+		Return((*lb.ClusterInfo)(nil), status.Error(codes.NotFound, "not attached")).Once()
+
+	healthy := mkRecheckVid(t, ep)
+	var got *lb.VolumeUpdate
+	require.NoError(t, d.ipACLVols.track(healthy, "jwt", []string{"10.0.0.9"}))
+	onHeldVol(clnt, mock.Anything, healthy)
+	onUpdateVolume(clnt, healthy, []string{"10.0.0.9"}, nil, &got)
+
+	d.recheckIPAcl(context.Background())
+
+	clnt.AssertExpectations(t)
+	require.Equal(t, []string{loopbackAddr}, got.IPAcl)
+	addrs := map[guuid.UUID][]string{}
+	for _, v := range d.ipACLVols.list() {
+		addrs[v.vid.uuid] = v.addrs
+	}
+	require.Equal(t, map[guuid.UUID][]string{
+		detached.uuid: {"10.0.0.9"},
+		healthy.uuid:  {loopbackAddr},
+	}, addrs)
+}
+
+// behind Lightbits ICM a volume whose node-stage JWT is rejected is looked
+// up again with the global JWT, wherever it is in the list.
+func TestRecheckIPAclPerVolumeGlobalJWT(t *testing.T) {
+	const ep = "10.0.0.1:443"
+	rejected := status.Error(codes.Unauthenticated, "token expired")
+	clnt := mkICMRecheckClient(ep)
+	d := mkRecheckDriver(clnt)
+	d.jwt.Store("global")
+
+	var got [2]*lb.VolumeUpdate
+	for i := range got {
+		vid := mkRecheckVid(t, ep)
+		require.NoError(t, d.ipACLVols.track(vid, "expired", []string{"10.0.0.9"}))
+		clnt.On("GetVolume", ctxHasJWT("expired"), vid.uuid, vid.projName).
+			Return((*lb.Volume)(nil), rejected).Once()
+		onHeldVol(clnt, ctxHasJWT("global"), vid)
+		clnt.On("UpdateVolume", ctxHasJWT("expired"), vid.uuid, vid.projName, mock.Anything).
+			Return((*lb.Volume)(nil), rejected).Once()
+		onUpdateVolume(clnt, vid, []string{"10.0.0.9"}, nil, &got[i])
+	}
+
+	d.recheckIPAcl(context.Background())
+
+	clnt.AssertExpectations(t)
+	for i := range got {
+		require.Equal(t, []string{loopbackAddr}, got[i].IPAcl)
 	}
 }

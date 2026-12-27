@@ -182,12 +182,23 @@ func (d *Driver) recheckClusterIPAcl(ctx context.Context, vols []*ipACLVol) {
 		"mgmt-ep": vid.mgmtEPs,
 	})
 
-	clnt, ci, shared, err := d.recheckClusterInfo(ctx, vols)
+	clnt, ci, err := d.recheckClusterInfo(ctx, vols)
 	if err != nil {
 		log.WithError(err).Warn("failed to get LB cluster info")
 		return
 	}
 	defer d.PutLBClient(clnt)
+
+	// Lightbits ICM has no cluster of its own to describe. the volumes of
+	// its management endpoint can live on different LB clusters, each
+	// reached from its own node addresses, so every volume is re-checked on
+	// its own: one that fails doesn't hold up the others.
+	if ci == nil {
+		for _, v := range vols {
+			d.recheckHeldVolIPAcl(ctx, log, clnt, v)
+		}
+		return
+	}
 
 	addrs, err := nodeDataPathAddrs(ci, vid)
 	if err != nil {
@@ -195,35 +206,64 @@ func (d *Driver) recheckClusterIPAcl(ctx context.Context, vols []*ipACLVol) {
 		return
 	}
 
-	for i, v := range vols {
-		vaddrs := addrs
-		// behind Lightbits ICM the volumes of one management endpoint can
-		// live on different LB clusters, each reached from its own node
-		// addresses: `ci` only describes the cluster of the first volume.
-		if !shared && i > 0 {
-			vaddrs, err = d.recheckVolAddrs(ctx, clnt, v)
-			if err != nil {
-				log.WithError(err).WithField("vol-uuid", v.vid.uuid).
-					Warn("failed to derive node data-path addresses")
-				continue
-			}
-		}
-		if !strlist.AreEqual(v.addrs, vaddrs) {
-			d.recheckVolIPAcl(ctx, log, clnt, v, vaddrs)
+	for _, v := range vols {
+		if !strlist.AreEqual(v.addrs, addrs) {
+			d.recheckVolIPAcl(ctx, log, clnt, v, addrs)
 		}
 	}
 }
 
-// recheckVolAddrs derives the node's data-path addresses towards the LB
-// cluster that holds `v`.
-func (d *Driver) recheckVolAddrs(ctx context.Context, clnt lb.Client, v *ipACLVol) ([]string, error) {
-	cctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(v.jwt)), ipACLRecheckTimeout)
-	defer cancel()
-	ci, err := volClusterInfo(cctx, clnt, v.vid)
-	if err != nil {
-		return nil, err
+// recheckHeldVolIPAcl re-checks `v` against the LB cluster that holds it. as
+// in recheckVolIPAcl(), a rejected node-stage JWT falls back to the global
+// JWT, and a volume that is gone is no longer tracked.
+func (d *Driver) recheckHeldVolIPAcl(
+	ctx context.Context, log *logrus.Entry, clnt lb.Client, v *ipACLVol,
+) {
+	log = log.WithFields(logrus.Fields{"vol-uuid": v.vid.uuid, "project": v.vid.projName})
+
+	addrs, gone, err := d.heldVolAddrs(ctx, clnt, v, v.jwt)
+	if v.jwt != "" && jwtRejected(err) && d.globalJWT() != "" {
+		log.WithError(err).Error("node-stage JWT rejected, retrying with the global JWT")
+		addrs, gone, err = d.heldVolAddrs(ctx, clnt, v, "")
 	}
-	return nodeDataPathAddrs(ci, v.vid)
+	switch {
+	case gone:
+		unlock := d.ipACLVols.lockVol(v.vid.uuid)
+		if d.ipACLVols.tracked(v) {
+			d.dropIPAclVol(log, v)
+			log.Info("volume gone, IP-ACL re-check stopped")
+		}
+		unlock()
+	case err != nil:
+		log.WithError(err).Warn("failed to derive node data-path addresses")
+	case !strlist.AreEqual(v.addrs, addrs):
+		d.recheckVolIPAcl(ctx, log, clnt, v, addrs)
+	}
+}
+
+// heldVolAddrs derives the node's data-path addresses towards the LB cluster
+// that holds `v`, as Lightbits ICM reports it on the volume, with `jwt`, or
+// with the global JWT if it is empty. `gone` tells a volume that no longer
+// exists from a cluster that is not, or no longer, known to ICM.
+func (d *Driver) heldVolAddrs(
+	ctx context.Context, clnt lb.Client, v *ipACLVol, jwt string,
+) (addrs []string, gone bool, err error) {
+	cctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(jwt)), ipACLRecheckTimeout)
+	defer cancel()
+	vol, err := clnt.GetVolume(cctx, v.vid.uuid, v.vid.projName)
+	if err != nil {
+		return nil, status.Code(err) == codes.NotFound, err
+	}
+	if vol.ClusterID == "" {
+		return nil, false, mkExternal("LB at '%s' names no cluster for volume '%s'",
+			v.vid.mgmtEPs[0], v.vid.uuid)
+	}
+	ci, err := clnt.GetClusterInfo(cctx, vol.ClusterID)
+	if err != nil {
+		return nil, false, err
+	}
+	addrs, err = nodeDataPathAddrs(ci, v.vid)
+	return addrs, false, err
 }
 
 func jwtRejected(err error) bool {
@@ -234,10 +274,11 @@ func jwtRejected(err error) bool {
 // recheckClusterInfo gets the cluster info with the JWT of each volume in
 // turn, and then with the global JWT, until one is accepted: the volumes of
 // one cluster can belong to different projects, and one JWT can expire
-// before the others.
+// before the others. the info is nil, with no error, if the management
+// endpoint is Lightbits ICM, which describes no cluster of its own.
 func (d *Driver) recheckClusterInfo(
 	ctx context.Context, vols []*ipACLVol,
-) (lb.Client, *lb.ClusterInfo, bool, error) {
+) (lb.Client, *lb.ClusterInfo, error) {
 	jwts := make([]string, 0, len(vols)+1)
 	for _, v := range vols {
 		jwts = append(jwts, v.jwt)
@@ -254,33 +295,35 @@ func (d *Driver) recheckClusterInfo(
 		tried[jwt] = true
 		var clnt lb.Client
 		var ci *lb.ClusterInfo
-		var shared bool
-		clnt, ci, shared, err = d.getClusterInfo(ctx, vols[0].vid, jwt)
+		clnt, ci, err = d.getClusterInfo(ctx, vols[0].vid, jwt)
 		if err == nil {
-			return clnt, ci, shared, nil
+			return clnt, ci, nil
 		}
 		if !jwtRejected(err) {
-			return nil, nil, false, err
+			return nil, nil, err
 		}
 	}
-	return nil, nil, false, err
+	return nil, nil, err
 }
 
 func (d *Driver) getClusterInfo(
 	ctx context.Context, vid lbResourceID, jwt string,
-) (lb.Client, *lb.ClusterInfo, bool, error) {
+) (lb.Client, *lb.ClusterInfo, error) {
 	cctx, cancel := context.WithTimeout(d.cloneCtxWithCreds(ctx, jwtCreds(jwt)), ipACLRecheckTimeout)
 	defer cancel()
 	clnt, err := d.GetLBClient(cctx, vid.mgmtEPs, vid.scheme)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
-	ci, shared, err := volClusterInfoShared(cctx, clnt, vid)
+	ci, err := clnt.GetClusterInfo(cctx, "")
+	if needsClusterID(err) {
+		return clnt, nil, nil
+	}
 	if err != nil {
 		d.PutLBClient(clnt)
-		return nil, nil, false, err
+		return nil, nil, err
 	}
-	return clnt, ci, shared, nil
+	return clnt, ci, nil
 }
 
 func (d *Driver) recheckVolIPAcl(

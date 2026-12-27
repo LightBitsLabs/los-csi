@@ -30,25 +30,22 @@ func TestVolClusterInfo(t *testing.T) {
 	down := status.Error(codes.Unavailable, "down")
 
 	testCases := []struct {
-		name       string
-		ownErr     error // of the call that names no cluster.
-		vol        *lb.Volume
-		volErr     error
-		heldErr    error // of the call that names the cluster of the volume.
-		want       *lb.ClusterInfo
-		wantShared bool
-		wantErr    error
+		name    string
+		ownErr  error // of the call that names no cluster.
+		vol     *lb.Volume
+		volErr  error
+		heldErr error // of the call that names the cluster of the volume.
+		want    *lb.ClusterInfo
+		wantErr error
 	}{
 		{
-			name:       "LB cluster describes itself, the volume is not looked up",
-			want:       own,
-			wantShared: true,
+			name: "LB cluster describes itself, the volume is not looked up",
+			want: own,
 		},
 		{
-			name:       "LB cluster error is passed on, the volume is not looked up",
-			ownErr:     down,
-			wantShared: true,
-			wantErr:    down,
+			name:    "LB cluster error is passed on, the volume is not looked up",
+			ownErr:  down,
+			wantErr: down,
 		},
 		{
 			name:   "ICM is asked for the cluster the volume reports",
@@ -96,9 +93,8 @@ func TestVolClusterInfo(t *testing.T) {
 				clnt.On("GetClusterInfo", mock.Anything, clusterID).Return(held, nil).Once()
 			}
 
-			ci, shared, err := volClusterInfoShared(context.Background(), clnt, vid)
+			ci, err := volClusterInfo(context.Background(), clnt, vid)
 			require.Equal(t, tc.wantErr, err)
-			require.Equal(t, tc.wantShared, shared)
 			if tc.wantErr == nil {
 				require.Equal(t, tc.want, ci)
 			}

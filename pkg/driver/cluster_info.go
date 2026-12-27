@@ -23,30 +23,25 @@ import (
 // looked up and the call repeated for its cluster. hence, two volumes with
 // the same management endpoint can yield different cluster infos.
 func volClusterInfo(ctx context.Context, clnt lb.Client, vid lbResourceID) (*lb.ClusterInfo, error) {
-	ci, _, err := volClusterInfoShared(ctx, clnt, vid)
-	return ci, err
-}
-
-// volClusterInfoShared is volClusterInfo() that also tells if the info is
-// `shared` by every volume of the management endpoint of `vid`, as it is
-// when the endpoint is an LB cluster. if it isn't, the info must be fetched
-// for each volume.
-func volClusterInfoShared(
-	ctx context.Context, clnt lb.Client, vid lbResourceID,
-) (ci *lb.ClusterInfo, shared bool, err error) {
-	ci, err = clnt.GetClusterInfo(ctx, "")
-	if status.Code(err) != codes.InvalidArgument {
-		return ci, true, err
+	ci, err := clnt.GetClusterInfo(ctx, "")
+	if !needsClusterID(err) {
+		return ci, err
 	}
 
 	vol, volErr := clnt.GetVolume(ctx, vid.uuid, vid.projName)
 	if volErr != nil {
-		return nil, false, volErr
+		return nil, volErr
 	}
 	if vol.ClusterID == "" {
 		// not ICM after all: report what the endpoint had to say.
-		return nil, false, err
+		return nil, err
 	}
-	ci, err = clnt.GetClusterInfo(ctx, vol.ClusterID)
-	return ci, false, err
+	return clnt.GetClusterInfo(ctx, vol.ClusterID)
+}
+
+// needsClusterID tells if `err` is the refusal of a GetClusterInfo() that
+// names no cluster by a management endpoint with no cluster of its own to
+// describe, i.e. Lightbits ICM.
+func needsClusterID(err error) bool {
+	return status.Code(err) == codes.InvalidArgument
 }
